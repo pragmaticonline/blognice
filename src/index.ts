@@ -150,6 +150,11 @@ async function ensureImportRecordsTable(db: D1Database): Promise<void> {
   } catch {}
 }
 import { checkLoginRateLimit, clearFailedLoginForEmail, recordFailedLogin } from "./login-rate-limit";
+import { checkSubscribeRateLimit, SUBSCRIBE_TENANT_DAILY_PENDING_MAX } from "./subscribe-rate-limit";
+import { checkSubscribeEmailDeliverability, isStrictlyValidEmail } from "./subscribe-email-guard";
+import { verifyTurnstileToken, turnstileApplies } from "./turnstile";
+import { isSubscribePaused } from "./subscribe-abuse-pause";
+import { honeypotTripped, formSubmittedTooFast, shouldHoldCommentForLinks } from "./form-guards";
 import { pushConfigured, sendBrowserPush, validBrowserPushSubscription, type BrowserPushSubscription, type PushPayload } from "./push";
 import { classifyPushDelivery } from "./push-state";
 import homepage from "../homepage.html";
@@ -266,6 +271,8 @@ type Bindings = {
 
   // Optional email (Resend). See src/email.ts. Unset = subscriptions still
   // work as capture-only (no emails sent).
+  TURNSTILE_SITE_KEY?: string; // var; public Turnstile widget key (see src/turnstile.ts)
+  TURNSTILE_SECRET_KEY?: string; // secret; Turnstile verification secret
   RESEND_API_KEY?: string; // secret
   MAILNICE_API_KEY?: string; // secret
   EMAIL_FROM?: string; // var, e.g. "Blog Nice <hello@blognice.com>"
@@ -1765,7 +1772,7 @@ app.get("/tag/:tag", async (c) => {
   const posts = results.filter((post) => {
     try { return JSON.parse(post.tags_json || "[]").includes(tag); } catch { return false; }
   });
-  return c.html(renderTagPage(tenant, tag, posts, originOf(c), analyticsConsentRequired(c.req.raw.cf?.country)));
+  return c.html(renderTagPage(tenant, tag, posts, originOf(c), analyticsConsentRequired(c.req.raw.cf?.country), subscribeTurnstileKey(c)));
 });
 
 // Create or upsert a post. Auth: Authorization: Bearer <API_TOKEN>.
@@ -6730,6 +6737,9 @@ app.post("/admin/b/:blogId/import/blogger", async (c) => {
 // ---------------------------------------------------------------------------
 // Public self-service signup: visitor -> their own blog, logged in.
 // ---------------------------------------------------------------------------
+function subscribeTurnstileKey(c: any): string {
+  return turnstileApplies(c.env, c.req.header("host") || "", c.env.ROOT_DOMAIN) ? (c.env.TURNSTILE_SITE_KEY || "") : "";
+}
 function getClientIp(c: any): string {
   const cfIp = String(c.req.header("cf-connecting-ip")||"").trim();
   if (cfIp) return cfIp.slice(0,64);
@@ -7652,10 +7662,43 @@ app.post("/subscribe", async (c) => {
         )
       : c.json({ ok: true });
 
-  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email))
+  // Invisible bot traps: a filled honeypot or a sub-second submit is a
+  // script. Answer exactly like a real signup so the trap stays invisible.
+  if (honeypotTripped(form?.get("website"))) return ok();
+  if (formSubmittedTooFast(form?.get("bn_ts"), Date.now())) return ok();
+
+  if (!isStrictlyValidEmail(email))
     return navigate
       ? c.html(renderSimplePage(tenant, "Subscribe", `<p>Please enter a valid email address.</p>`), 400)
       : c.json({ error: "Please enter a valid email address." }, 400);
+
+  // Abuse guard: per-IP and per-tenant buckets in signup_rate_limits. Runs
+  // before any DB read/write or mail send, and never keys on the email
+  // address (attacker-controlled cardinality). Stale buckets are pruned by
+  // the scheduled cleanup, not in this hot path.
+  const subscribeLimit = await checkSubscribeRateLimit(c, getClientIp(c), tenant.id);
+  if (!subscribeLimit.allowed) {
+    const retryAfter = String(subscribeLimit.retryAfter ?? 3600);
+    if (navigate) {
+      const response = c.html(
+        renderSimplePage(tenant, "Too many requests", `<p>Too many subscription attempts. Please try again later.</p>`),
+        429
+      );
+      response.headers.set("Retry-After", retryAfter);
+      return response;
+    }
+    return c.json({ error: "Too many subscription attempts. Please try again later." }, 429, { "Retry-After": retryAfter });
+  }
+
+  // Bot gate (inert until TURNSTILE_* keys are configured): scripted list
+  // submissions cannot mint a token, human readers clear it invisibly.
+  if (turnstileApplies(c.env, c.req.header("host") || "", c.env.ROOT_DOMAIN)) {
+    const human = await verifyTurnstileToken(c.env, String(form?.get("cf-turnstile-response") ?? ""), getClientIp(c));
+    if (!human)
+      return navigate
+        ? c.html(renderSimplePage(tenant, "Subscribe", `<p>Please complete the verification and try again.</p>`), 400)
+        : c.json({ error: "Please complete the verification and try again." }, 400);
+  }
 
   const existing = await c.env.DB.prepare(
     "SELECT 1 FROM subscribers WHERE tenant_id = ? AND email = ? AND confirmed_at IS NOT NULL"
@@ -7675,6 +7718,33 @@ app.post("/subscribe", async (c) => {
   ).bind(tenant.id, email).first<{ sent_at: number }>();
   if (pending) return ok();
 
+  // Daily circuit breaker: a blog minting hundreds of unconfirmed signups in
+  // a day is being worked through an old address list, not discovered by
+  // readers. Stop sending for that blog today; the response stays the same.
+  const pendingToday = await c.env.DB.prepare(
+    "SELECT COUNT(*) AS n FROM subscriber_confirmations WHERE tenant_id = ? AND sent_at > ?"
+  ).bind(tenant.id, now - 86400).first<{ n: number }>().catch(() => null);
+  if ((pendingToday?.n ?? 0) >= SUBSCRIBE_TENANT_DAILY_PENDING_MAX) return ok();
+
+  // Bounce-outcome circuit breaker: when this blog's recent confirmation
+  // mail mostly bounces and rarely confirms, pause sending for the blog.
+  if (await isSubscribePaused(c.env.DB, tenant.id, now)) return ok();
+
+  // Never mail an address that has already bounced or complained anywhere on
+  // the platform; the queue consumer re-checks this at send time as well.
+  const suppressed = await c.env.DB.prepare(
+    "SELECT 1 FROM email_suppressions WHERE email = ? LIMIT 1"
+  ).bind(email).first().catch(() => null);
+  if (suppressed) return ok();
+
+  // Pre-send deliverability: throwaway domains and domains that cannot
+  // receive mail (no MX and no A/AAAA, or NXDOMAIN) get no confirmation
+  // mail and no pending row. The response is deliberately the same ok() as
+  // a real signup, so the form cannot be used as a validation oracle; a
+  // DNS outage verdict never blocks a reader.
+  const deliverability = await checkSubscribeEmailDeliverability(email);
+  if (deliverability !== "deliverable" && deliverability !== "unknown") return ok();
+
   const rawToken = crypto.randomUUID();
   const tokenHash = await sha256hex(rawToken);
   const origin = publicOrigin(c.env, tenant);
@@ -7684,6 +7754,9 @@ app.post("/subscribe", async (c) => {
     emailKind: "subscriber-confirmation",
     idempotencyKey: `subscriber-confirmation:${tokenHash}`,
     to: email,
+    // Tenant tag so MailNice bounce webhooks can attribute the bounce to
+    // this blog, feeding suppression and the bounce-pause circuit breaker.
+    tag: String(tenant.id),
     ...subscriberConfirmationEmail({ blogTitle: tenant.title, confirmUrl }),
     senderName: tenant.title,
   };
@@ -8099,6 +8172,10 @@ async function cleanupPushState(env: Bindings): Promise<void> {
     env.DB.prepare("DELETE FROM push_subscription_limits WHERE window_start < ?").bind(now - 172800),
     env.DB.prepare("DELETE FROM push_deliveries WHERE sent_at IS NOT NULL AND sent_at < ?").bind(now - 2592000),
     env.DB.prepare("DELETE FROM push_subscriptions WHERE (last_success_at IS NOT NULL AND last_success_at < ?) OR (last_success_at IS NULL AND updated_at < ?) OR (tenant_id IN (SELECT id FROM tenants WHERE browser_push_enabled = 0) AND updated_at < ?)").bind(now - 7776000, now - 7776000, now - 2592000),
+    // Rate-limit buckets (signup, login, subscribe) roll over in place via
+    // window_start; this drops buckets idle for over a day so the hot paths
+    // never pay for a full-table scan per request.
+    env.DB.prepare("DELETE FROM signup_rate_limits WHERE window_start < ?").bind(now - 86400),
   ]);
 }
 
@@ -8844,6 +8921,12 @@ app.post("/mailnice/webhook", async (c) => {
     const sub = await c.env.DB.prepare("SELECT tenant_id FROM subscribers WHERE email = ? LIMIT 1").bind(toEmail.toLowerCase()).first<{ tenant_id: number }>();
     tenantId = sub?.tenant_id ?? null;
   }
+  if (!tenantId && toEmail) {
+    // Bounced confirmation mail: the address never became a subscriber, but
+    // its pending row still names the blog that sent to it.
+    const pendingSub = await c.env.DB.prepare("SELECT tenant_id FROM subscriber_confirmations WHERE email = ? LIMIT 1").bind(toEmail.toLowerCase()).first<{ tenant_id: number }>().catch(() => null);
+    tenantId = pendingSub?.tenant_id ?? null;
+  }
   if (!tenantId && domain) {
     const domRow = await c.env.DB.prepare("SELECT id FROM tenants WHERE custom_domain = ? OR slug = ? LIMIT 1").bind(domain, domain.replace(/\.blognice\.com$/i, "")).first<{ id: number }>();
     tenantId = domRow?.id ?? null;
@@ -9426,7 +9509,7 @@ async function serveBlogHome(c: any, tenant: Tenant, basePath: string): Promise<
       }
     }
 
-    return new Response(renderHome(tenant, results, originOf(c), analyticsConsentRequired(c.req.raw.cf?.country), popularPosts, navigationItems, pageNumber, hasMorePosts, basePath), {
+    return new Response(renderHome(tenant, results, originOf(c), analyticsConsentRequired(c.req.raw.cf?.country), popularPosts, navigationItems, pageNumber, hasMorePosts, basePath, subscribeTurnstileKey(c)), {
       status: 200,
       headers: { "content-type": "text/html; charset=utf-8" },
     });
@@ -9549,7 +9632,7 @@ async function serveDraftPreview(c: any): Promise<Response | null> {
   if (htmlBody.includes("bitchute-embed")) htmlBody = expandBitchuteEmbeds(htmlBody);
   const relatedPosts = await publishedRelatedPosts(c.env, tenant, post);
   return new Response(
-    renderPost(tenant, post, htmlBody, originOf(c), adminOriginOf(c), analyticsConsentRequired(c.req.raw.cf?.country), relatedPosts, true),
+    renderPost(tenant, post, htmlBody, originOf(c), adminOriginOf(c), analyticsConsentRequired(c.req.raw.cf?.country), relatedPosts, true, "", subscribeTurnstileKey(c)),
     {
       status: 200,
       headers: { "content-type": "text/html; charset=utf-8", "cache-control": "private, no-store" },
@@ -9699,7 +9782,7 @@ app.get("/:slug", async (c) => {
         commentSection = renderCommentSection(post, results);
       } catch {}
     }
-    return new Response(renderPost(tenant, post, htmlBody, originOf(c), adminOriginOf(c), analyticsConsentRequired(c.req.raw.cf?.country), relatedPosts, false, commentSection), {
+    return new Response(renderPost(tenant, post, htmlBody, originOf(c), adminOriginOf(c), analyticsConsentRequired(c.req.raw.cf?.country), relatedPosts, false, commentSection, subscribeTurnstileKey(c)), {
       status: 200,
       headers: { "content-type": "text/html; charset=utf-8" },
     });
@@ -10038,9 +10121,13 @@ async function publishUnverifiedComments(c: any, tenant: Tenant, emailHash: stri
       await db.prepare("DELETE FROM comments WHERE tenant_id = ? AND id = ? AND status = 'unverified'").bind(tenant.id, draft.id).run();
       continue;
     }
+    // Link-heavy drafts go to the moderation queue on verification instead
+    // of publishing: the click proves the address, not the content.
+    const nextStatus = shouldHoldCommentForLinks(draft.body) ? "pending" : "approved";
     const flipped = await db.prepare(
-      "UPDATE comments SET status = 'approved', parent_id = ?, decided_at = ? WHERE tenant_id = ? AND id = ? AND status = 'unverified'"
-    ).bind(parentId, now, tenant.id, draft.id).run();
+      "UPDATE comments SET status = ?, parent_id = ?, decided_at = ? WHERE tenant_id = ? AND id = ? AND status = 'unverified'"
+    ).bind(nextStatus, parentId, now, tenant.id, draft.id).run();
+    if (nextStatus === "pending") continue;
     if (Number((flipped as any)?.meta?.changes ?? 0) !== 1) continue;
     published++;
     const comment = { id: draft.id, parent_id: parentId, author_name: draft.author_name, body: draft.body, created_at: draft.created_at, avatar_hue: draft.avatar_hue ?? null, avatar_key: draft.avatar_key ?? null, website: draft.website ?? null, likes: 0, dislikes: 0 };
@@ -10200,6 +10287,7 @@ async function enrollCommentSubscriber(
     emailKind: "subscriber-confirmation",
     idempotencyKey: `subscriber-confirmation:${tokenHash}`,
     to: email,
+    tag: String(tenant.id),
     ...subscriberConfirmationEmail({ blogTitle: tenant.title, confirmUrl }),
     senderName: tenant.title,
   };
@@ -10343,6 +10431,9 @@ app.post("/:slug/comments", async (c) => {
   const identity = cookie ? await commentIdentityByCookie(c.env, tenant, cookie) : null;
   let payload: any = null;
   try { payload = await c.req.json(); } catch { return c.json({ error: "Invalid request." }, 400); }
+  // Invisible bot traps: fake the usual pending response, store/mail nothing.
+  if (honeypotTripped(payload?.hp_website)) return c.json({ pending: true }, 202);
+  if (formSubmittedTooFast(payload?.form_elapsed_ms, Date.now(), "elapsed")) return c.json({ pending: true }, 202);
   if (!identity || !identity.verified_at) return submitUnverifiedComment(c, tenant, post, payload);
   const body = String(payload?.body ?? "").trim();
   if (!body || body.length > COMMENT_BODY_MAX) return c.json({ error: `Comment must be 1 to ${COMMENT_BODY_MAX} characters.` }, 400);
@@ -10369,13 +10460,16 @@ app.post("/:slug/comments", async (c) => {
   const avatarHue = Number.isInteger(hueRaw) && hueRaw >= 0 && hueRaw < 360 ? hueRaw : null;
   const avatarKey = typeof identity.avatar_key === "string" && identity.avatar_key.startsWith("avatars/") ? identity.avatar_key : null;
   const website = normalizeCommentWebsite(identity.website);
+  // Link-heavy comments from verified readers are held for the owner's
+  // moderation queue instead of publishing instantly.
+  const status = shouldHoldCommentForLinks(body) ? "pending" : "approved";
   const inserted = await db.prepare(
     "INSERT INTO comments (tenant_id, post_id, parent_id, author_name, email_hash, body, status, created_at, decided_at, avatar_hue, avatar_key, website) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-  ).bind(tenant.id, post.id, parentId, identity.author_name, identity.email_hash, body, "approved", now, now, avatarHue, avatarKey, website).run();
+  ).bind(tenant.id, post.id, parentId, identity.author_name, identity.email_hash, body, status, now, status === "pending" ? null : now, avatarHue, avatarKey, website).run();
   await logCommentAttempt(c.env, tenant, "submit", identity.email_hash, now);
   try { recordCustomEvent(c.env, tenant.id, { name: "comment_posted", path: `/${post.slug}`, visitor: "", country: "", device: "", browser: "" }); } catch {}
   // Keep the server-rendered section fresh: the post page is edge-cached.
-  c.executionCtx.waitUntil(purge(c, [`/${post.slug}`]).catch(() => {}));
+  if (status === "approved") c.executionCtx.waitUntil(purge(c, [`/${post.slug}`]).catch(() => {}));
   const id = Number((inserted as any)?.meta?.last_row_id ?? 0);
   let subscribed: "pending" | "active" | false = false;
   if (payload?.subscribe === true) {
@@ -10384,14 +10478,16 @@ app.post("/:slug/comments", async (c) => {
       subscribed = await enrollCommentSubscriber(c.env, tenant, subEmail, `/${post.slug}`);
     }
   }
-  if (parentId && parent && parent.email_hash !== identity.email_hash) {
+  if (status === "approved" && parentId && parent && parent.email_hash !== identity.email_hash) {
     c.executionCtx.waitUntil(notifyCommentReply(c.env, tenant, post, { id, body }, identity.author_name, parent.email_hash).catch(() => false));
   }
-  c.executionCtx.waitUntil(broadcastCommentEvent(c.env, tenant, post.id, {
-    type: "comment-approved",
-    comment: { id, parent_id: parentId, author_name: identity.author_name, body, created_at: now, avatar_hue: avatarHue, avatar_key: avatarKey, website },
-  }).catch(() => false));
-  return c.json({ comment: { id, parent_id: parentId, author_name: identity.author_name, body, status: "approved", created_at: now, avatar_hue: avatarHue, avatar_key: avatarKey, website, likes: 0, dislikes: 0, my_vote: 0, subscribed } }, 201);
+  if (status === "approved") {
+    c.executionCtx.waitUntil(broadcastCommentEvent(c.env, tenant, post.id, {
+      type: "comment-approved",
+      comment: { id, parent_id: parentId, author_name: identity.author_name, body, created_at: now, avatar_hue: avatarHue, avatar_key: avatarKey, website },
+    }).catch(() => false));
+  }
+  return c.json({ comment: { id, parent_id: parentId, author_name: identity.author_name, body, status, created_at: now, avatar_hue: avatarHue, avatar_key: avatarKey, website, likes: 0, dislikes: 0, my_vote: 0, subscribed } }, 201);
 });
 
 // Comment likes/dislikes. Verified readers only; one vote each. Tapping the

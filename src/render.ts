@@ -388,12 +388,18 @@ function openingParagraphHasDropCap(html: string): boolean {
 // The reader-facing subscribe box, with progressive-enhancement JS: it submits
 // via fetch and shows an inline message, but the plain <form> still works
 // without JS (the endpoint returns a confirmation page).
-function subscribeBox(tenant: Tenant): string {
+function subscribeBox(tenant: Tenant, turnstileSiteKey = ""): string {
+  const turnstile = turnstileSiteKey
+    ? `<div class="cf-turnstile" data-sitekey="${esc(turnstileSiteKey)}"></div><script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>`
+    : "";
   return `<section class="subscribe">
     <h3>Subscribe to ${esc(tenant.title)}</h3>
     <p class="sub-sub">Get new posts delivered to your inbox.</p>
     <form action="/subscribe" method="post" data-sub>
       <input type="email" name="email" placeholder="you@example.com" required aria-label="Email address">
+      <span style="display:none" aria-hidden="true"><label>Website<input type="text" name="website" tabindex="-1" autocomplete="off"></label></span>
+      <input type="hidden" name="bn_ts" value="">
+      ${turnstile}
       <button type="submit">Subscribe</button>
     </form>
     <div class="sub-msg" data-sub-msg></div>
@@ -408,6 +414,8 @@ function subscribeBox(tenant: Tenant): string {
     (function () {
       var form = document.querySelector("form[data-sub]");
       if (!form) return;
+      var tsField = form.querySelector('[name="bn_ts"]');
+      if (tsField) tsField.value = String(Date.now());
       var msg = document.querySelector("[data-sub-msg]");
       form.addEventListener("submit", function (e) {
         e.preventDefault();
@@ -415,6 +423,10 @@ function subscribeBox(tenant: Tenant): string {
         if (!email) return;
         msg.textContent = "Subscribing…";
         var fd = new FormData(); fd.append("email", email);
+        var cfField = form.querySelector('[name="cf-turnstile-response"]');
+        if (cfField && cfField.value) fd.append("cf-turnstile-response", cfField.value);
+        var stampField = form.querySelector('[name="bn_ts"]');
+        if (stampField && stampField.value) fd.append("bn_ts", stampField.value);
         try {
           fd.append("source", location.pathname.slice(0, 300));
           var usp = new URLSearchParams(location.search);
@@ -1391,7 +1403,8 @@ export function renderHome(
   navigationPages: NavigationItem[] = [],
   pageNumber = 1,
   hasMorePosts = false,
-  basePath = "/"
+  basePath = "/",
+  turnstileSiteKey = ""
 ): string {
   const base = basePath === "/blog" ? "/blog" : "/";
   const absBase = base === "/" ? `${origin}/` : `${origin}${base}`;
@@ -1418,13 +1431,13 @@ export function renderHome(
       : `<div class="blog-avatar">${monogram(tenant.title)}</div>`;
     return shell({
       tenant, pageTitle: tenant.title, description: tenant.description || tenant.title, analyticsConsentRequired, promoContext: base === "/blog" ? "page" : "home",
-      canonical: absBase, ownerEdit: { href: `${origin}/admin/b/${tenant.public_id}/settings`, dataAttr: "blog-edit", label: "Open blog settings" }, body: `${withNavigation(header(noPostsAvatar))}<section class="blog-section blog-featured-section"><p class="feed-meta">No posts yet.</p></section>${topics.length ? `<div class="blog-topics blog-topics-bottom" aria-label="Blog topics">${topics.map((topic) => `<span>#${esc(topic)}</span>`).join("")}</div>` : ""}<div id="subscribe" class="blog-subscribe-wrap">${subscribeBox(tenant)}</div>${ownerScript}`, jsonLd: { "@context": "https://schema.org", "@type": "Blog", name: tenant.title, url: absBase, description: tenant.description || undefined },
+      canonical: absBase, ownerEdit: { href: `${origin}/admin/b/${tenant.public_id}/settings`, dataAttr: "blog-edit", label: "Open blog settings" }, body: `${withNavigation(header(noPostsAvatar))}<section class="blog-section blog-featured-section"><p class="feed-meta">No posts yet.</p></section>${topics.length ? `<div class="blog-topics blog-topics-bottom" aria-label="Blog topics">${topics.map((topic) => `<span>#${esc(topic)}</span>`).join("")}</div>` : ""}<div id="subscribe" class="blog-subscribe-wrap">${subscribeBox(tenant, turnstileSiteKey)}</div>${ownerScript}`, jsonLd: { "@context": "https://schema.org", "@type": "Blog", name: tenant.title, url: absBase, description: tenant.description || undefined },
     });
   }
   if (pageNumber > 1) {
     const archiveCards = posts.map(card).join("");
     const pager = `<nav class="blog-pagination" aria-label="Post pages">${pageNumber > 2 ? `<a href="${pageUrl(pageNumber - 1)}">Previous</a>` : `<a href="${base}">Previous</a>`}${hasMorePosts ? `<a href="${pageUrl(pageNumber + 1)}">Next</a>` : ""}</nav>`;
-    const archiveBody = `${withNavigation(header(tenant.avatar_key ? `<img class="blog-avatar" src="/media/${esc(tenant.avatar_key)}" alt="">` : `<div class="blog-avatar">${monogram(tenant.title)}</div>`))}<section class="blog-section blog-archive-section"><div class="blog-grid-head"><h1>More posts</h1><p class="feed-meta">Page ${pageNumber}</p></div><div class="blog-cards">${archiveCards}</div>${pager}</section><div id="subscribe" class="blog-subscribe-wrap">${subscribeBox(tenant)}</div>${ownerScript}`;
+    const archiveBody = `${withNavigation(header(tenant.avatar_key ? `<img class="blog-avatar" src="/media/${esc(tenant.avatar_key)}" alt="">` : `<div class="blog-avatar">${monogram(tenant.title)}</div>`))}<section class="blog-section blog-archive-section"><div class="blog-grid-head"><h1>More posts</h1><p class="feed-meta">Page ${pageNumber}</p></div><div class="blog-cards">${archiveCards}</div>${pager}</section><div id="subscribe" class="blog-subscribe-wrap">${subscribeBox(tenant, turnstileSiteKey)}</div>${ownerScript}`;
     const archivePrev = pageNumber > 2 ? `${absBase}?page=${pageNumber - 1}` : absBase;
     const archiveNext = hasMorePosts ? `${absBase}?page=${pageNumber + 1}` : undefined;
     const archiveNoindex = !posts.length;
@@ -1451,7 +1464,7 @@ export function renderHome(
     ${more.length ? `<section class="blog-section blog-more-section" style="padding-top:0"><div class="blog-grid-head"><h2>More posts</h2>${hasMorePosts ? `<a class="blog-see-all" href="${base}?page=2">See all <span aria-hidden="true">→</span></a>` : ""}</div><div class="blog-cards">${more.map(card).join("")}</div></section>` : ""}
     ${popular.length ? `<section class="blog-popular-section blog-section"><div class="blog-grid-head"><h2>Popular posts</h2></div><div class="blog-popular-cards">${popular.map(popularCard).join("")}</div></section>` : ""}
     ${topics.length ? `<div class="blog-topics blog-topics-bottom" aria-label="Blog topics">${topics.map((topic) => `<span>#${esc(topic)}</span>`).join("")}</div>` : ""}
-    <div id="subscribe" class="blog-subscribe-wrap">${subscribeBox(tenant)}</div>`;
+    <div id="subscribe" class="blog-subscribe-wrap">${subscribeBox(tenant, turnstileSiteKey)}</div>`;
 
   const homeImage = featured.featured_image_key ? `${origin}/media/${featured.featured_image_key}` : (tenant.avatar_key ? `${origin}/media/${tenant.avatar_key}` : undefined);
   const homeNext = hasMorePosts ? `${absBase}?page=2` : undefined;
@@ -1495,14 +1508,15 @@ export function renderTagPage(
   tag: string,
   posts: Post[],
   origin: string,
-  analyticsConsentRequired = false
+  analyticsConsentRequired = false,
+  turnstileSiteKey = ""
 ): string {
   const avatar = tenant.avatar_key
     ? `<img class="blog-avatar" src="/media/${esc(tenant.avatar_key)}" alt="">`
     : `<div class="blog-avatar">${monogram(tenant.title)}</div>`;
   const header = `<nav class="blog-nav"><a href="${esc(headerHref(tenant))}"${headerLinkIsExternal(tenant) ? ' target="_blank" rel="noopener noreferrer"' : ''} class="blog-header-id"><div>${avatar}</div><div class="blog-header-text"><div class="site-title">${esc(tenant.title)}</div>${tenant.description ? `<div class="blog-tagline">${esc(tenant.description)}</div>` : ""}</div></a></nav>`;
   const cards = posts.map((post) => `<article class="blog-card"><a class="blog-art" href="/${esc(post.slug)}">${post.featured_image_key ? `<img src="/media/${esc(post.featured_image_key)}" ${contentAlt(post.title)} loading="lazy" width="800" height="450" style="aspect-ratio:16/9;object-fit:cover">` : ""}</a><h3><a href="/${esc(post.slug)}">${esc(post.title)}</a></h3><p class="blog-excerpt">${esc(excerpt(post.body_md, 125))}</p><div class="blog-meta">${formatDate(post.created_at)} · ${readingTime(post.body_md)} min read</div></article>`).join("");
-  const body = `${header}<section class="blog-section tag-page"><div class="blog-kicker">Posts tagged</div><h1 class="tag-page-title">#${esc(tag)}</h1>${posts.length ? `<div class="blog-cards">${cards}</div>` : `<p class="feed-meta">No published posts use this tag yet.</p>`}</section><div id="subscribe" class="blog-subscribe-wrap">${subscribeBox(tenant)}</div>`;
+  const body = `${header}<section class="blog-section tag-page"><div class="blog-kicker">Posts tagged</div><h1 class="tag-page-title">#${esc(tag)}</h1>${posts.length ? `<div class="blog-cards">${cards}</div>` : `<p class="feed-meta">No published posts use this tag yet.</p>`}</section><div id="subscribe" class="blog-subscribe-wrap">${subscribeBox(tenant, turnstileSiteKey)}</div>`;
   const tagJsonLd = [
     {
       "@context": "https://schema.org",
@@ -1795,7 +1809,9 @@ const COMMENT_CLIENT_SCRIPT = `<script>(function(){
       bodyField=form.querySelector("[data-field-body]"),parentField=form.querySelector("[data-field-parent]"),
       siteField=form.querySelector("[data-field-site]"),note=form.querySelector("[data-form-note]"),
       subField=form.querySelector("[data-field-subscribe]"),
+      hpField=form.querySelector("[data-field-hp]"),
       subRow=form.querySelector("[data-subscribe-row]");
+  var formSeenAt=Date.now();
   // The subscribe box lives in two places only: the first-comment modal
   // (checked by default, remembered after) and reader settings. It never
   // shows on the inline page form: the form moves between page and modal,
@@ -2035,6 +2051,8 @@ const COMMENT_CLIENT_SCRIPT = `<script>(function(){
     var boxShown=!!(subRow&&!subRow.hidden);
     try{localStorage.setItem("bn_comment_identity",JSON.stringify({name:nameField.value,email:emailField.value,website:siteNow||""}));if(boxShown)localStorage.setItem(SUB_ASKED_KEY,"1");paintSubRow();}catch(err){}
     var payload={body:bodyText};
+    payload.hp_website=hpField?hpField.value:"";
+    payload.form_elapsed_ms=Date.now()-formSeenAt;
     payload.email=emailField.value;payload.author_name=nameField.value;
     if(siteNow)payload.website=siteNow;
     var replyParent=parentField.value||"";
@@ -2064,7 +2082,7 @@ const COMMENT_CLIENT_SCRIPT = `<script>(function(){
           else location.reload();
           var subState=j&&j.comment?j.comment.subscribed:false;
           if(subState==="pending"||subState==="active"){try{localStorage.setItem(SUB_KEY,"1");}catch(e){}}
-          say(subState==="pending"?"Posted. Check your inbox to confirm your subscription.":"Posted.");
+          say(j&&j.comment&&j.comment.status==="pending"?"Posted — awaiting moderation.":subState==="pending"?"Posted. Check your inbox to confirm your subscription.":"Posted.");
         });
       }
       if(r.status===202){
@@ -2239,6 +2257,7 @@ export function renderCommentSection(post: { id: number; slug: string }, rows: C
     + `<div class="comment-entry"><span class="comment-entry-avatar" data-entry-avatar aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4.2"/><path d="M3.5 21c.6-4.3 4-6.6 8.5-6.6s7.9 2.3 8.5 6.6"/></svg></span>`
     + `<div class="comment-bubble"><textarea data-field-body maxlength="2000" required aria-label="Comment"></textarea></div></div>`
     + `<input type="hidden" data-field-parent value="">`
+    + `<span style="display:none" aria-hidden="true"><label>Website<input type="text" data-field-hp tabindex="-1" autocomplete="off"></label></span>`
     + `<label class="subscribe-row" data-subscribe-row hidden><input type="checkbox" data-field-subscribe checked> Email me updates</label>`
     + `<button type="submit">Send</button>`
     + `<p class="form-note" data-form-note hidden></p>`
@@ -2275,7 +2294,8 @@ export function renderPost(
   analyticsConsentRequired = false,
   relatedPosts: Post[] = [],
   isDraftPreview = false,
-  commentSection = ""
+  commentSection = "",
+  turnstileSiteKey = ""
 ): string {
   const shareUrl = `${origin}/${post.slug}`;
   const shareTitle = post.title;
@@ -2326,7 +2346,7 @@ export function renderPost(
     ${featuredBlock}
     ${tags.length ? `<div class="post-tags" aria-label="Post tags">${tags.map((tag) => `<a href="/tag/${encodeURIComponent(tag)}">#${esc(tag)}</a>`).join("")}</div>` : ""}
     <div class="${proseClass}">${htmlBody}</div>
-    ${subscribeBox(tenant)}
+    ${subscribeBox(tenant, turnstileSiteKey)}
     ${relatedBlock}
     ${commentSection}
     <a class="backlink" href="/">&larr; All posts</a>

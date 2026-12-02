@@ -25,6 +25,7 @@
     "CF_ACCOUNT_ID": "30142eba9e53a37522d1c59b298db661",
     "CNAME_TARGET": "fallback.blognice.com",
     "EMAIL_FROM": "blognice <support@mailer.blognice.com>",
+    "TURNSTILE_SITE_KEY": "0x4AAAAAAGcWXA8infp9zL3j",
     "STRIPE_MONTHLY_PRICE_ID": "price_1U7W3OAqOquRLVdtVt83qzRH",
     "STRIPE_YEARLY_PRICE_ID": "price_1U7W3PAqOquRLVdtJFW7uSqT",
     "STRIPE_AFFILIATE_COUPON_ID": "blognice-affiliate-10-12m",
