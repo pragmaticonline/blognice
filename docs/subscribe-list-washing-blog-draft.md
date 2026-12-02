@@ -2,7 +2,7 @@
 
 **Public author:** The Dev Team
 **Topics:** security, email, cloudflare, spam, blognice
-**Status:** Published 2026-12-02 — post 2447 live at https://development.blognice.com/stopping-list-washing-on-the-subscribe-form (human approval given in session; published via direct D1 flip, so the API publish side-effects — subscriber/push notification fan-out and IndexNow — did not run)
+**Status:** Published 2026-12-02 — post 2447 live at https://development.blognice.com/stopping-list-washing-on-the-subscribe-form (human approval given in session; published via direct D1 flip, which initially skipped the API publish side-effects — subscriber/push notification fan-out and IndexNow. Those were then triggered with the owner's approval by replicating the publish path: both one-shot flags claimed, queue messages pushed, caches purged. Verified: 3 post-notification emails sent, push campaign completed)
 **Related PR:** #172 `5b0f1e5` (branch `ship/subscribe-spam-guards`, commit `7e773b9`)
 
 ## Draft body (body_md — title not repeated)
