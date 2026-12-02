@@ -40,7 +40,7 @@ curl https://www.blognice.com/api/v1/me -H "Authorization: Bearer YOUR_KEY"
 
 ### `GET /api/v1/blogs/:blogId`
 
-Returns `slug`, `title`, `description`, `footer_name`, `accent_color`, `topics`, `social_links`, `navigation_links`, `header_link_url`, `theme`, `custom_css`, `promo_enabled`, `promo_placement`, `promo_image`, `promo_body_md`, `promo_cta_text`, `promo_cta_url`, `browser_push_enabled`, `custom_domain`, `role`.
+Returns `slug`, `title`, `description`, `footer_name`, `accent_color`, `topics`, `social_links`, `navigation_links`, `header_link_url`, `theme`, `custom_css`, `promo_enabled`, `promo_placement`, `promo_image`, `promo_body_md`, `promo_cta_text`, `promo_cta_url`, `browser_push_enabled`, `favorites_enabled`, `google_site_verification`, `custom_domain`, `role`.
 
 ### `PATCH /api/v1/blogs/:blogId` — update settings (requires `settings.manage`)
 
