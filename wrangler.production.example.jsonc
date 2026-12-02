@@ -14,6 +14,7 @@
 		"CF_ACCOUNT_ID": "replace-with-account-id",
 		"CNAME_TARGET": "fallback.example.com",
 		"EMAIL_FROM": "Blognice <support@mailer.example.com>",
+		"TURNSTILE_SITE_KEY": "replace-with-turnstile-site-key",
 		"VAPID_SUBJECT": "mailto:support@example.com",
 		"VAPID_PUBLIC_KEY": "replace-with-vapid-public-key",
 		"STRIPE_MONTHLY_PRICE_ID": "replace-with-monthly-price-id",

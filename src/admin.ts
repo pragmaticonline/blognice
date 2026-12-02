@@ -2880,12 +2880,19 @@ export function commentsPage(
   const rows = items.map((item) => {
     const action = item.status === "removed"
       ? `<form method="post" action="${base}/${item.id}/restore"><button class="linkbtn" type="submit">Restore</button></form>`
-      : `<form method="post" action="${base}/${item.id}/remove"><button class="linkbtn" type="submit">Remove</button></form>`;
+      : item.status === "pending"
+        ? `<form method="post" action="${base}/${item.id}/restore"><button class="linkbtn" type="submit">Approve</button></form> <form method="post" action="${base}/${item.id}/remove"><button class="linkbtn" type="submit">Remove</button></form>`
+        : `<form method="post" action="${base}/${item.id}/remove"><button class="linkbtn" type="submit">Remove</button></form>`;
+    const pill = item.status === "removed"
+      ? `<span class="status-pill status-removed">Removed</span>`
+      : item.status === "pending"
+        ? `<span class="status-pill" style="background:#fdf3d8;color:#7a5c12">Pending</span>`
+        : `<span class="status-pill status-approved">Approved</span>`;
     return `<tr><td style="white-space:nowrap">${esc(formatDate(item.created_at))}</td>`
       + `<td><a href="/admin/b/${esc(tenant.public_id)}/edit/${item.post_id}">${esc(item.post_title || `Post #${item.post_id}`)}</a></td>`
       + `<td>${esc(item.author_name)}</td>`
       + `<td>${esc(item.body.length > 160 ? item.body.slice(0, 160) + "…" : item.body)}</td>`
-      + `<td>${item.status === "removed" ? `<span class="status-pill status-removed">Removed</span>` : `<span class="status-pill status-approved">Approved</span>`}</td>`
+      + `<td>${pill}</td>`
       + `<td>${action}</td></tr>`;
   }).join("");
   const content = items.length

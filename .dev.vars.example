@@ -22,6 +22,14 @@ DYNADOT_SANDBOX = "false"
 GOOGLE_CLIENT_ID = "your-google-client-id.apps.googleusercontent.com"
 GOOGLE_CLIENT_SECRET = "your-google-client-secret"
 
+# Turnstile bot gate for POST /subscribe (optional). Create a widget in the
+# Cloudflare dashboard (Turnstile -> Add widget) for your blog domains.
+# Both values must be set to activate; leave unset to keep the gate off.
+# Production: TURNSTILE_SITE_KEY is a var in wrangler.production.jsonc and
+# TURNSTILE_SECRET_KEY is set with `wrangler secret put TURNSTILE_SECRET_KEY`.
+TURNSTILE_SITE_KEY = "your-turnstile-site-key"
+TURNSTILE_SECRET_KEY = "your-turnstile-secret-key"
+
 # X Conversion API (server-side purchase events). Generate in X Ads Manager
 # (Events Manager → Conversions API → Generate access token) and set with
 # `wrangler secret put X_PIXEL_TOKEN`. Without it the web pixel still fires.

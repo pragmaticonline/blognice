@@ -12,6 +12,11 @@ export const SUBSCRIBE_IP_MAX = 20;
 // Per-blog ceiling so a distributed flood against one blog is capped while a
 // genuine viral spike still mostly fits; excess attempts retry next hour.
 export const SUBSCRIBE_TENANT_MAX = 200;
+// Daily circuit breaker, enforced in the subscribe handler against pending
+// confirmation rows: a blog minting this many unconfirmed signups in 24h is
+// being list-washed, not going viral. Excess attempts get the normal
+// "check your inbox" response but no mail is sent.
+export const SUBSCRIBE_TENANT_DAILY_PENDING_MAX = 300;
 
 type RateLimitContext = { env: { DB: D1Database } };
 
