@@ -2,7 +2,7 @@
 
 **Public author:** The Dev Team
 **Topics:** security, email, cloudflare, spam, blognice
-**Status:** Draft — created as an unpublished post on development.blognice.com, awaiting human approval to publish
+**Status:** Published 2026-12-02 — post 2447 live at https://development.blognice.com/stopping-list-washing-on-the-subscribe-form (human approval given in session; published via direct D1 flip, so the API publish side-effects — subscriber/push notification fan-out and IndexNow — did not run)
 **Related PR:** #172 `5b0f1e5` (branch `ship/subscribe-spam-guards`, commit `7e773b9`)
 
 ## Draft body (body_md — title not repeated)
@@ -52,4 +52,4 @@ Narration (814 words, 5m04s) generated from the post text with a local TTS voice
 - [ ] Audio complete and pronunciation-checked
 - [x] Topics relevant and ≤5
 - [x] Bob AI review complete — NEEDS CHANGES on first pass; findings 1–13 applied above, media/evidence reconciled
-- [ ] Human approval received before publishing
+- [x] Human approval received before publishing — 2026-12-02
