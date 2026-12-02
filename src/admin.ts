@@ -2518,6 +2518,13 @@ export function settingsPage(
           <p class="help">Allow readers to opt in to browser notifications when this blog publishes a new post. Readers must still grant permission in their browser.</p>
           <label><input type="checkbox" name="browser_push_enabled" value="1"${tenant.browser_push_enabled ? " checked" : ""}> Enable browser notifications for this blog</label>
         </fieldset>
+        <fieldset class="settings-card"><legend>Search &amp; discovery</legend>
+          <p class="help">Show Google's “Add to favorites” button under the subscribe form. Readers who favorite your blog are more likely to see it in Google AI answers. This loads a Google script on your blog pages.</p>
+          <label><input type="checkbox" name="favorites_enabled" value="1"${(tenant as any).favorites_enabled ? " checked" : ""}> Show “Add to favorites” button</label>
+          <label for="google-verification">Google Search Console verification token</label>
+          <input id="google-verification" name="google_site_verification" type="text" value="${esc(String((tenant as any).google_site_verification || ""))}" placeholder="Paste the token, or the whole meta tag" maxlength="600" autocapitalize="none" autocorrect="off" spellcheck="false">
+          <p class="help">In Google Search Console, add your blog address as a property and choose the HTML tag method, then paste what it gives you here. Once Google verifies, use its generative AI Insights to see how your posts appear in AI answers.</p>
+        </fieldset>
         <fieldset class="settings-card"><legend>Comments</legend>
           <p class="help">Allow readers with a verified email address to post comments on this blog. All comments are approved automatically; remove anything unwanted from the blog's Comments section.</p>
           <label><input type="checkbox" name="comments_enabled" value="1"${tenant.comments_enabled ? " checked" : ""}> Enable comments for this blog</label>

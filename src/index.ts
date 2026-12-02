@@ -155,6 +155,7 @@ import { checkSubscribeEmailDeliverability, isStrictlyValidEmail } from "./subsc
 import { verifyTurnstileToken, turnstileApplies } from "./turnstile";
 import { isSubscribePaused } from "./subscribe-abuse-pause";
 import { honeypotTripped, formSubmittedTooFast, shouldHoldCommentForLinks } from "./form-guards";
+import { normalizeGoogleSiteVerification } from "./google-discovery";
 import { pushConfigured, sendBrowserPush, validBrowserPushSubscription, type BrowserPushSubscription, type PushPayload } from "./push";
 import { classifyPushDelivery } from "./push-state";
 import homepage from "../homepage.html";
@@ -629,6 +630,12 @@ async function ensureTenantHeaderLinkColumn(env: Bindings): Promise<void> {
   } catch {}
   try {
     await env.DB.prepare("ALTER TABLE tenants ADD COLUMN browser_push_enabled INTEGER NOT NULL DEFAULT 0").run();
+  } catch {}
+  try {
+    await env.DB.prepare("ALTER TABLE tenants ADD COLUMN favorites_enabled INTEGER NOT NULL DEFAULT 0").run();
+  } catch {}
+  try {
+    await env.DB.prepare("ALTER TABLE tenants ADD COLUMN google_site_verification TEXT NOT NULL DEFAULT ''").run();
   } catch {}
   try {
     await env.DB.prepare("ALTER TABLE tenants ADD COLUMN comments_enabled INTEGER NOT NULL DEFAULT 0").run();
@@ -2456,6 +2463,8 @@ app.get("/api/v1/blogs/:blogId", async (c) => {
       social_links: social,
       navigation_links,
       browser_push_enabled: !!tenant.browser_push_enabled,
+      favorites_enabled: !!Number((tenant as any).favorites_enabled ?? 0),
+      google_site_verification: String((tenant as any).google_site_verification ?? ""),
       comments_enabled: !!tenant.comments_enabled,
       header_link_url: (tenant as any).header_link_url || "/",
       theme: normalizeBlogTheme((tenant as any).theme),
@@ -2539,6 +2548,13 @@ app.patch("/api/v1/blogs/:blogId", async (c) => {
     }
   }
   const browserPushEnabled = has("browser_push_enabled") ? (body.browser_push_enabled ? 1 : 0) : (tenant.browser_push_enabled ? 1 : 0);
+  const favoritesEnabled = has("favorites_enabled") ? (body.favorites_enabled ? 1 : 0) : (Number((tenant as any).favorites_enabled ?? 0) ? 1 : 0);
+  let googleSiteVerification = String((tenant as any).google_site_verification ?? "");
+  if (has("google_site_verification")) {
+    const parsed = normalizeGoogleSiteVerification(body.google_site_verification);
+    if (parsed.error) return c.json({ error: parsed.error }, 400);
+    googleSiteVerification = parsed.token;
+  }
   const commentsEnabled = has("comments_enabled") ? (body.comments_enabled ? 1 : 0) : (tenant.comments_enabled ? 1 : 0);
   let headerLinkUrl = (tenant as any).header_link_url || "/";
   if (has("header_link_url")) {
@@ -2643,8 +2659,8 @@ app.patch("/api/v1/blogs/:blogId", async (c) => {
   }
   await ensureTenantHeaderLinkColumn(c.env);
   const finalAvatarKey = avatarKey === undefined ? (tenant as any).avatar_key || null : avatarKey;
-  await c.env.DB.prepare("UPDATE tenants SET slug = ?, title = ?, description = ?, footer_name = ?, accent_color = ?, topics_json = ?, social_links_json = ?, navigation_links_json = ?, browser_push_enabled = ?, comments_enabled = ?, header_link_url = ?, avatar_key = ?, theme = ?, custom_css = ?, promo_enabled = ?, promo_placement = ?, promo_image = ?, promo_body_md = ?, promo_cta_text = ?, promo_cta_url = ? WHERE id = ?")
-    .bind(slug, title, description, footerName, accentColor, JSON.stringify(topics), JSON.stringify(socialLinks), JSON.stringify(navigationLinks), browserPushEnabled, commentsEnabled, headerLinkUrl, finalAvatarKey, theme, customCss, promoEnabled, promoPlacement, promoImage, promoBody, promoCtaText, promoCtaUrl, tenant.id).run();
+  await c.env.DB.prepare("UPDATE tenants SET slug = ?, title = ?, description = ?, footer_name = ?, accent_color = ?, topics_json = ?, social_links_json = ?, navigation_links_json = ?, browser_push_enabled = ?, favorites_enabled = ?, google_site_verification = ?, comments_enabled = ?, header_link_url = ?, avatar_key = ?, theme = ?, custom_css = ?, promo_enabled = ?, promo_placement = ?, promo_image = ?, promo_body_md = ?, promo_cta_text = ?, promo_cta_url = ? WHERE id = ?")
+    .bind(slug, title, description, footerName, accentColor, JSON.stringify(topics), JSON.stringify(socialLinks), JSON.stringify(navigationLinks), browserPushEnabled, favoritesEnabled, googleSiteVerification, commentsEnabled, headerLinkUrl, finalAvatarKey, theme, customCss, promoEnabled, promoPlacement, promoImage, promoBody, promoCtaText, promoCtaUrl, tenant.id).run();
   queueBlogAudit(c, tenant.id, account.id, "blog_settings_updated", "settings");
   const updatedTenant = { ...tenant, slug } as Tenant;
   c.executionCtx.waitUntil((async () => {
@@ -2653,7 +2669,7 @@ app.patch("/api/v1/blogs/:blogId", async (c) => {
   })());
   const retAvatarKey = finalAvatarKey;
   const retAvatarUrl = retAvatarKey ? `/media/${retAvatarKey}` : null;
-  return c.json({ blog: { public_id: tenant.public_id, slug, title, description, footer_name: footerName, accent_color: accentColor, topics, social_links: socialLinks, navigation_links: navigationLinks, browser_push_enabled: !!browserPushEnabled, comments_enabled: !!commentsEnabled, header_link_url: headerLinkUrl, theme, custom_css: customCss, promo_enabled: !!promoEnabled, promo_placement: promoPlacement, promo_image: promoImage, promo_body_md: promoBody, promo_cta_text: promoCtaText, promo_cta_url: promoCtaUrl, custom_domain: tenant.custom_domain, avatar_key: retAvatarKey, avatar_url: retAvatarUrl, profile_image_key: retAvatarKey, profile_image_url: retAvatarUrl, created_at: tenant.created_at } });
+  return c.json({ blog: { public_id: tenant.public_id, slug, title, description, footer_name: footerName, accent_color: accentColor, topics, social_links: socialLinks, navigation_links: navigationLinks, browser_push_enabled: !!browserPushEnabled, favorites_enabled: !!favoritesEnabled, google_site_verification: googleSiteVerification, comments_enabled: !!commentsEnabled, header_link_url: headerLinkUrl, theme, custom_css: customCss, promo_enabled: !!promoEnabled, promo_placement: promoPlacement, promo_image: promoImage, promo_body_md: promoBody, promo_cta_text: promoCtaText, promo_cta_url: promoCtaUrl, custom_domain: tenant.custom_domain, avatar_key: retAvatarKey, avatar_url: retAvatarUrl, profile_image_key: retAvatarKey, profile_image_url: retAvatarUrl, created_at: tenant.created_at } });
 });
 
 app.post("/api/v1/blogs", async (c) => {
@@ -5975,6 +5991,11 @@ app.post("/admin/b/:blogId/settings", async (c) => {
   const description = String(form.get("description") ?? "").trim();
   const browserPushEnabled = form.get("browser_push_enabled") === "1" ? 1 : 0;
   const commentsEnabled = form.get("comments_enabled") === "1" ? 1 : 0;
+  const favoritesEnabledAdmin = form.get("favorites_enabled") === "1" ? 1 : 0;
+  const googleVerificationParsed = normalizeGoogleSiteVerification(form.get("google_site_verification"));
+  if (googleVerificationParsed.error)
+    return c.html(settingsPage(ctx.account, ctx.tenant, { isOwner: ctx.role === "owner", error: googleVerificationParsed.error }), 400);
+  const googleSiteVerificationAdmin = googleVerificationParsed.token;
   const footerName = String(form.get("footer_name") ?? "").trim().slice(0, 160);
   const accentColor = String(form.get("accent_color") ?? "").trim();
   const theme = normalizeBlogTheme(form.get("theme"));
@@ -6075,13 +6096,13 @@ app.post("/admin/b/:blogId/settings", async (c) => {
       .bind(ctx.tenant.slug, ctx.tenant.id, now).run();
   }
   await ensureTenantHeaderLinkColumn(c.env);
-  await c.env.DB.prepare("UPDATE tenants SET slug = ?, title = ?, description = ?, footer_name = ?, accent_color = ?, topics_json = ?, social_links_json = ?, browser_push_enabled = ?, comments_enabled = ?, header_link_url = ?, theme = ?, custom_css = ?, promo_enabled = ?, promo_placement = ?, promo_image = ?, promo_body_md = ?, promo_cta_text = ?, promo_cta_url = ? WHERE id = ?")
-    .bind(slug, title, description, footerName, accentColor.toLowerCase(), JSON.stringify(normalizedTopics.topics), JSON.stringify(socialLinks), browserPushEnabled, commentsEnabled, headerLinkUrl, theme, customCss, promoEnabled, promoPlacement, promoImage, promoBody, promoCtaText, promoCtaUrl, ctx.tenant.id)
+  await c.env.DB.prepare("UPDATE tenants SET slug = ?, title = ?, description = ?, footer_name = ?, accent_color = ?, topics_json = ?, social_links_json = ?, browser_push_enabled = ?, favorites_enabled = ?, google_site_verification = ?, comments_enabled = ?, header_link_url = ?, theme = ?, custom_css = ?, promo_enabled = ?, promo_placement = ?, promo_image = ?, promo_body_md = ?, promo_cta_text = ?, promo_cta_url = ? WHERE id = ?")
+    .bind(slug, title, description, footerName, accentColor.toLowerCase(), JSON.stringify(normalizedTopics.topics), JSON.stringify(socialLinks), browserPushEnabled, favoritesEnabledAdmin, googleSiteVerificationAdmin, commentsEnabled, headerLinkUrl, theme, customCss, promoEnabled, promoPlacement, promoImage, promoBody, promoCtaText, promoCtaUrl, ctx.tenant.id)
     .run();
   queueBlogAudit(c, ctx.tenant.id, ctx.account.id, "blog_settings_updated", "settings");
 
   c.executionCtx.waitUntil(purgeTenantEverywhere(c.env, ctx.tenant).catch(() => {}));
-  const updated = { ...ctx.tenant, slug, title, description, footer_name: footerName, accent_color: accentColor.toLowerCase(), topics_json: JSON.stringify(normalizedTopics.topics), social_links_json: JSON.stringify(socialLinks), browser_push_enabled: browserPushEnabled, comments_enabled: commentsEnabled, header_link_url: headerLinkUrl, theme, custom_css: customCss, promo_enabled: promoEnabled, promo_placement: promoPlacement, promo_image: promoImage, promo_body_md: promoBody, promo_cta_text: promoCtaText, promo_cta_url: promoCtaUrl };
+  const updated = { ...ctx.tenant, slug, title, description, footer_name: footerName, accent_color: accentColor.toLowerCase(), topics_json: JSON.stringify(normalizedTopics.topics), social_links_json: JSON.stringify(socialLinks), browser_push_enabled: browserPushEnabled, favorites_enabled: favoritesEnabledAdmin, google_site_verification: googleSiteVerificationAdmin, comments_enabled: commentsEnabled, header_link_url: headerLinkUrl, theme, custom_css: customCss, promo_enabled: promoEnabled, promo_placement: promoPlacement, promo_image: promoImage, promo_body_md: promoBody, promo_cta_text: promoCtaText, promo_cta_url: promoCtaUrl };
   return c.html(settingsPage(ctx.account, updated, { isOwner: ctx.role === "owner", notice: "Saved." }));
 });
 

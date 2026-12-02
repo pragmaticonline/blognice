@@ -1,3 +1,4 @@
+import { googleVerificationMeta, favoritesButtonHtml } from "./google-discovery";
 import { metricsBeacon } from "./metrics";
 import { renderMarkdown } from "./markdown";
 
@@ -31,6 +32,8 @@ export type Tenant = {
   social_links_json?: string | null;
   navigation_links_json?: string | null;
   browser_push_enabled?: number;
+  favorites_enabled?: number; // owner opt-in for Google's Add to favorites button
+  google_site_verification?: string | null; // Search Console HTML-tag token
   comments_enabled?: number;
   header_link_url?: string | null;
   home_landing_page_id?: number | null; // soft pointer to landing_pages.id in the posts DB; NULL = blog is homepage
@@ -402,6 +405,7 @@ function subscribeBox(tenant: Tenant, turnstileSiteKey = ""): string {
       ${turnstile}
       <button type="submit">Subscribe</button>
     </form>
+    ${favoritesButtonHtml(tenant.favorites_enabled)}
     <div class="sub-msg" data-sub-msg></div>
     <div class="push-optin" data-push-box data-push-owner-enabled="${tenant.browser_push_enabled ? "1" : "0"}">
       <p class="sub-sub">Optional: get one notification when this blog publishes a new post. You can turn it off in your browser settings.</p>
@@ -1309,6 +1313,7 @@ ${modifiedAt ? `<meta property="article:modified_time" content="${new Date(modif
 <meta name="viewport" content="width=device-width, initial-scale=1">
 ` : ""}<title>${esc(pageTitle)}</title>
 <meta name="description" content="${esc(description)}">
+${googleVerificationMeta(String(tenant.google_site_verification || ""))}
 ${canonicalTag}
 ${robotsMeta}
 ${prevLink}
