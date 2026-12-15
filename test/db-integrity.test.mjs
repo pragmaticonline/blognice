@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "./helpers/miniflare.mjs";
 import { deleteTenantPosts, tenantDb } from "../src/db.ts";
 
 test("tenant database routing fails closed for an unbound shard", () => {

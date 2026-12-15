@@ -1,4 +1,4 @@
-import webpush from "web-push";
+import { sendNotification } from "web-push";
 
 export type BrowserPushSubscription = {
   endpoint: string;
@@ -56,7 +56,7 @@ export async function validBrowserPushSubscription(value: unknown): Promise<bool
 export async function sendBrowserPush(env: PushConfig, subscription: BrowserPushSubscription, payload: PushPayload): Promise<number> {
   if (!pushConfigured(env)) throw new Error("Browser push is not configured.");
   const response = await Promise.race([
-    webpush.sendNotification(subscription, JSON.stringify(payload), {
+    sendNotification(subscription, JSON.stringify(payload), {
     TTL: 86400,
     vapidDetails: { subject: env.VAPID_SUBJECT!, publicKey: env.VAPID_PUBLIC_KEY!, privateKey: env.VAPID_PRIVATE_KEY! },
     }),

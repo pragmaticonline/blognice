@@ -4,7 +4,7 @@ import fs, { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { Script } from "node:vm";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "./helpers/miniflare.mjs";
 import {
   MAX_PROMO_BODY_LENGTH,
   MAX_PROMO_CTA_TEXT_LENGTH,

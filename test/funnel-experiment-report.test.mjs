@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import test from "node:test";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "./helpers/miniflare.mjs";
 import { getFunnelExperimentReportInDb } from "../src/funnel-experiment-report.ts";
 
 async function fixture() {

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "./helpers/miniflare.mjs";
 import { build } from "esbuild";
 
 async function createBundle() {
@@ -18,7 +18,7 @@ async function createBundle() {
       name: "stub",
       setup(p) {
         p.onResolve({ filter: /^web-push$/ }, () => ({ path: "stub", namespace: "stub" }));
-        p.onLoad({ filter: /.*/, namespace: "stub" }, () => ({ contents: "export default { sendNotification: async()=>({statusCode:201}) }", loader: "js" }));
+        p.onLoad({ filter: /.*/, namespace: "stub" }, () => ({ contents: "export const sendNotification = async()=>({statusCode:201}); export default { sendNotification };", loader: "js" }));
       },
     }],
   });
