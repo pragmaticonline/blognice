@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "./helpers/miniflare.mjs";
 import { build } from "esbuild";
 
 const base64url = (bytes) => Buffer.from(bytes).toString("base64").replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
@@ -26,7 +26,7 @@ test.before(async () => {
       name: "web-push-test-stub",
       setup(plugin) {
         plugin.onResolve({ filter: /^web-push$/ }, () => ({ path: "web-push-test-stub", namespace: "push-test" }));
-        plugin.onLoad({ filter: /.*/, namespace: "push-test" }, () => ({ contents: "const calls = new Map(); export default { sendNotification: async (subscription) => { if (subscription.endpoint.includes('concurrent-claim')) await new Promise((resolve) => setTimeout(resolve, 100)); const prior = calls.get(subscription.endpoint) || 0; calls.set(subscription.endpoint, prior + 1); const match = subscription.endpoint.match(/status-(\\d+)/); const statusCode = subscription.endpoint.includes('recover-after-dlq') && prior >= 6 ? 201 : (match ? Number(match[1]) : 201); if (statusCode !== 201) throw Object.assign(new Error('provider response'), { statusCode }); return { statusCode }; } };", loader: "js" }));
+        plugin.onLoad({ filter: /.*/, namespace: "push-test" }, () => ({ contents: "const calls = new Map(); export const sendNotification = async (subscription) => { if (subscription.endpoint.includes('concurrent-claim')) await new Promise((resolve) => setTimeout(resolve, 100)); const prior = calls.get(subscription.endpoint) || 0; calls.set(subscription.endpoint, prior + 1); const match = subscription.endpoint.match(/status-(\\d+)/); const statusCode = subscription.endpoint.includes('recover-after-dlq') && prior >= 6 ? 201 : (match ? Number(match[1]) : 201); if (statusCode !== 201) throw Object.assign(new Error('provider response'), { statusCode }); return { statusCode }; }; export default { sendNotification };", loader: "js" }));
       },
     }],
   });

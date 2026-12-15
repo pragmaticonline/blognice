@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import test from "node:test";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "./helpers/miniflare.mjs";
 import { preparePayoutInDb, recognizeRevenueInDb } from "../src/affiliate.ts";
 
 const require = createRequire(import.meta.url);

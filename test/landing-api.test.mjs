@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import test from "node:test";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "./helpers/miniflare.mjs";
 
 const require = createRequire(import.meta.url);
 for (const extension of [".html", ".svg"]) {

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import test from "node:test";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "./helpers/miniflare.mjs";
 import { approveAffiliatePayoutInDb, attachStripeConnectedAccountInDb, attachStripePromotionCodeInDb, beginCheckoutAttributionInDb, captureReferral, captureReferralInDb, closeAttributionOpportunityInDb, createNowPaymentsCheckoutInDb, createStripeCheckoutInDb, decideInstallmentEligibility, enableAffiliateProfileInDb, hasIndependentPayoutApprovalInDb, loadStripePayoutDispatchInDb, normalizeNowPaymentsAffiliatePayment, normalizeStripeAffiliatePayment, openDisputeReserveInDb, openStripeDisputeInDb, parseAffiliateStripeConnectCountries, parsePayoutDualControlThreshold, prepareAffiliatePayoutBatchInDb, preparePayoutInDb, reacceptAffiliateTermsInDb, reconcilePayoutInDb, recordAffiliateAccountRelationshipInDb, recordManualAffiliateAdjustmentInDb, recordPendingStripeFinancialEventInDb, recordPayoutDispatchResultInDb, recordRefundInDb, recordStripeCreditNoteInDb, recordStripeRefundInDb, refundNowPaymentsCheckoutInDb, replayPendingStripeFinancialEventsInDb, requireCurrentAffiliateTermsInDb, requireOutdatedAffiliateTermsInDb, recognizeRevenue, recognizeRevenueInDb, resolveDisputeInDb, resolveStripeDisputeInDb, settleNowPaymentsCheckoutInDb, settleStripeInvoiceInDb, updateStripeConnectedAccountStatusInDb } from "../src/affiliate.ts";
 import { getAffiliatePayoutQueueInDb } from "../src/affiliate-support.ts";
 import { captureSignupReferral, handleReferralCodeSubmission, handleReferralLink } from "../src/affiliate-referral.ts";

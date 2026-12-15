@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "./helpers/miniflare.mjs";
 import { build } from "esbuild";
 
 globalThis.caches = { default: { delete: async () => true } };
@@ -48,7 +48,7 @@ async function setup() {
       name: "web-push-stub",
       setup(plugin) {
         plugin.onResolve({ filter: /^web-push$/ }, () => ({ path: "web-push-stub", namespace: "audio-conv-stub" }));
-        plugin.onLoad({ filter: /.*/, namespace: "audio-conv-stub" }, () => ({ contents: "export default {};", loader: "js" }));
+        plugin.onLoad({ filter: /.*/, namespace: "audio-conv-stub" }, () => ({ contents: "export const sendNotification = async()=>({statusCode:201}); export default { sendNotification };", loader: "js" }));
       },
     }],
   });

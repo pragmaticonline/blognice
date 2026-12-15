@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import test from "node:test";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "./helpers/miniflare.mjs";
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
 import { parseNavigationLinks, navigationLinkNewTab, renderHome, renderPage } from "../src/render.ts";

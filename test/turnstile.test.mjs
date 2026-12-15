@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import test from "node:test";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "./helpers/miniflare.mjs";
 import { turnstileEnabled, turnstileApplies, verifyTurnstileToken } from "../src/turnstile.ts";
 import { shouldPauseSubscribeSends, isSubscribePaused, SUBSCRIBE_PAUSE_MIN_BOUNCES } from "../src/subscribe-abuse-pause.ts";
 

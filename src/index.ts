@@ -2103,7 +2103,7 @@ app.post("/api/v1/blogs/:blogId/posts", async (c) => {
     }
   }
   c.executionCtx.waitUntil(
-    purgeTenant(c.env, tenant, ["/", "/" + slug, "/sitemap.xml"])
+    purgeTenant(c.env, tenant, ["/", "/" + slug, "/sitemap.xml"]).catch(() => {})
   );
   if (published) {
     queueIndexNow(c, tenant, ["/", "/" + slug]);
@@ -2209,7 +2209,7 @@ app.patch("/api/v1/blogs/:blogId/posts/:id", async (c) => {
     }
   }
   c.executionCtx.waitUntil(
-    purgeTenant(c.env, tenant, ["/", "/" + post.slug, "/" + slug, "/sitemap.xml"])
+    purgeTenant(c.env, tenant, ["/", "/" + post.slug, "/" + slug, "/sitemap.xml"]).catch(() => {})
   );
   if (post.published || published) queueIndexNow(c, tenant, ["/", "/" + post.slug, "/" + slug]);
   if (!post.published && published) {
@@ -2238,7 +2238,7 @@ app.delete("/api/v1/blogs/:blogId/posts/:id", async (c) => {
     .bind(c.req.param("id"), tenant.id)
     .run();
   c.executionCtx.waitUntil(
-    purgeTenant(c.env, tenant, ["/", "/" + post.slug, "/sitemap.xml"])
+    purgeTenant(c.env, tenant, ["/", "/" + post.slug, "/sitemap.xml"]).catch(() => {})
   );
   if (post.published) queueIndexNow(c, tenant, ["/", "/" + post.slug]);
   return c.json({ ok: true });
@@ -4779,7 +4779,7 @@ app.post("/admin/b/:blogId/save", async (c) => {
   }
 
   c.executionCtx.waitUntil(
-    purgeTenant(c.env, ctx.tenant, ["/", ...(previousSlug ? ["/" + previousSlug] : []), "/" + slug, "/sitemap.xml"])
+    purgeTenant(c.env, ctx.tenant, ["/", ...(previousSlug ? ["/" + previousSlug] : []), "/" + slug, "/sitemap.xml"]).catch(() => {})
   );
   if (published === 1 || wasPublished === 1) queueIndexNow(c, ctx.tenant, ["/", ...(previousSlug ? ["/" + previousSlug] : []), "/" + slug]);
   // Email subscribers when a post first goes live (draft/new -> published).
@@ -4816,7 +4816,7 @@ app.post("/admin/b/:blogId/delete/:id", async (c) => {
       .run();
     if (post.audio_key) await c.env.MEDIA.delete(post.audio_key);
     c.executionCtx.waitUntil(
-      purgeTenant(c.env, ctx.tenant, ["/", "/" + post.slug, "/sitemap.xml"])
+      purgeTenant(c.env, ctx.tenant, ["/", "/" + post.slug, "/sitemap.xml"]).catch(() => {})
     );
     if (post.published) queueIndexNow(c, ctx.tenant, ["/", "/" + post.slug]);
     queueBlogAudit(c, ctx.tenant.id, ctx.account.id, "post_deleted", post.slug);

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs, { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "./helpers/miniflare.mjs";
 import { normalizeCustomCss, customCssTag, renderPost, MAX_CUSTOM_CSS_LENGTH } from "../src/render.ts";
 
 const require = createRequire(import.meta.url);

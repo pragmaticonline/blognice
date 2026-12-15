@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "./helpers/miniflare.mjs";
 import fs from "node:fs";
 import { checkLoginRateLimit, clearFailedLoginForEmail, recordFailedLogin } from "../src/login-rate-limit.ts";
 
