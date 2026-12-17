@@ -11,10 +11,34 @@ export type ImageContextMode = "prompt" | "post" | "blog";
 export type ImageStyle = "editorial-photo" | "editorial-illustration" | "cinematic" | "child-crayon" | "arcade-action" | "risograph" | "paper-collage" | "watercolor" | "minimal" | "pepe-wojak" | "auto";
 export type ImageContextPost = { title: string; body_md: string };
 
+// Linear-scan markdown link/image stripping (images dropped, link text
+// kept). Regex equivalents backtrack polynomially on repeated "![" input.
+function stripMarkdownLinks(value: string): string {
+  let out = "";
+  let i = 0;
+  while (i < value.length) {
+    const isImage = value.startsWith("![", i);
+    const open = isImage ? i + 1 : value[i] === "[" ? i : -1;
+    if (open >= 0) {
+      const close = value.indexOf("]", open + 1);
+      if (close > open && (isImage || close > open + 1) && value[close + 1] === "(") {
+        const end = value.indexOf(")", close + 2);
+        if (end > close) {
+          if (!isImage) out += value.slice(open + 1, close);
+          else out += " ";
+          i = end + 1;
+          continue;
+        }
+      }
+    }
+    out += value[i];
+    i++;
+  }
+  return out;
+}
+
 function plainText(value: string): string {
-  return value
-    .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+  return stripMarkdownLinks(value)
     .replace(/[`*_>#~-]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
