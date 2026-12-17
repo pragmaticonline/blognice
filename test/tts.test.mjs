@@ -9,7 +9,7 @@ for (const extension of [".html", ".svg"]) {
     module.exports = readFileSync(filename, "utf8");
   };
 }
-import { applyManagedSpokenForms, applyPronunciations, buildAudioPrompts, classifyTtsError, mergeWav, narrationChunks, narrationSections, narrationText, pronunciationReplacements, removeCitationClusters, spedUpWav, splitSentences, ttsBytes, ttsChunkMax, validWavAudio, wavAssembly, TTS_AURA_CHUNK_MAX, TTS_CHUNK_MAX, TTS_FALLBACK_MODEL, TTS_HARD_PAUSE, TTS_MODEL, TTS_PLAYBACK_SPEED, TTS_PUNCTUATION_PAUSE_SECONDS, TTS_RETRY_DELAYS, TTS_TRUNCATED_RETRY_DELAYS, TTS_SENTENCE_PAUSE_SECONDS, TTS_SOFT_PAUSE, TTS_STRUCTURE_PAUSE_SECONDS, TTS_TEXT_MAX, TTS_TITLE_PAUSE_SECONDS } from "../src/tts.ts";
+import { applyManagedSpokenForms, applyPronunciations, buildAudioPrompts, classifyTtsError, mergeWav, narrationChunks, narrationSections, narrationText, pronunciationReplacements, removeCitationClusters, spedUpWav, splitSentences, ttsBytes, ttsChunkMax, validWavAudio, wavAssembly, TTS_AURA_CHUNK_MAX, TTS_CHUNK_MAX, TTS_FALLBACK_MODEL, TTS_HARD_PAUSE, TTS_MODEL, TTS_PLAYBACK_SPEED, TTS_PUNCTUATION_PAUSE_SECONDS, TTS_RETRY_DELAYS, TTS_TRUNCATED_RETRY_DELAYS, TTS_SENTENCE_PAUSE_SECONDS, TTS_SOFT_PAUSE, TTS_STRUCTURE_PAUSE_SECONDS, TTS_TEXT_MAX, TTS_TITLE_PAUSE_SECONDS, TTS_MIMO_CHUNK_MAX } from "../src/tts.ts";
 
 function wav(samples) {
   const bytes = new Uint8Array(44 + samples.length);
@@ -400,6 +400,24 @@ test("audio prompts pause hardest at the strongest boundary", () => {
     { text: "Final paragraph.", pauseAfter: 0 },
   ]);
   assert.equal(TTS_SENTENCE_PAUSE_SECONDS, 0.2);
+});
+
+test("packed audio prompts group sentences without crossing structural boundaries", () => {
+  const body = `First sentence.\n\nSecond sentence.${TTS_SOFT_PAUSE}After colon one.\n\nAfter colon two.${TTS_HARD_PAUSE}Final paragraph sentence.`;
+  assert.deepEqual(buildAudioPrompts("Title.", body, TTS_MIMO_CHUNK_MAX, true), [
+    { text: "Title.", pauseAfter: TTS_TITLE_PAUSE_SECONDS },
+    { text: "First sentence. Second sentence.", pauseAfter: TTS_PUNCTUATION_PAUSE_SECONDS },
+    { text: "After colon one. After colon two.", pauseAfter: TTS_STRUCTURE_PAUSE_SECONDS },
+    { text: "Final paragraph sentence.", pauseAfter: 0 },
+  ]);
+  // Size flushes keep the last included sentence's pause.
+  assert.deepEqual(buildAudioPrompts("Title.", "Cats sleep.\n\nDogs bark.\n\nBirds sing.\n\nFish swim.", 22, true), [
+    { text: "Title.", pauseAfter: TTS_TITLE_PAUSE_SECONDS },
+    { text: "Cats sleep. Dogs bark.", pauseAfter: TTS_SENTENCE_PAUSE_SECONDS },
+    { text: "Birds sing. Fish swim.", pauseAfter: 0 },
+  ]);
+  // Unpacked (Aura) mode is unchanged: one prompt per sentence.
+  assert.equal(buildAudioPrompts("Title.", body, TTS_MIMO_CHUNK_MAX).length, 6);
 });
 
 test("model names with version and size read as spoken words", () => {
@@ -844,7 +862,9 @@ test("audio jobs record the selected engine and render on it (source checks)", (
   assert.match(src, /checkpointHash = await sha256hex\(`\$\{[^`]*jobVoice[^`]*\}`\)/);
   assert.match(src, /speed\?: number;/);
   assert.match(src, /selectTtsSpeed\(await readTtsSpeedSetting\((c\.env\.DB|env\.DB)\)\)/);
-  assert.match(src, /job\.model[^)]*job\.voice \?\? null, jobSpeed\)/);
+  assert.match(src, /job\.model[^)]*job\.voice \?\? null, jobSpeed(?:,|\))/);
+  assert.match(src, /jobSpeed, wiroCredentialsOf\(env\)\)/);
+  assert.equal((src.match(/buildAudioPrompts\(preparedTitle, preparedBody, ttsChunkMax\(jobModel\), jobModel === TTS_MIMO_MODEL\)/g) || []).length, 2, "both job-creation paths pack prompts for MiMo");
   assert.match(src, /checkpointHash = await sha256hex\(`\$\{[^`]*jobSpeed[^`]*\}`\)/);
 });
 
@@ -903,4 +923,130 @@ test("aura voice selection fails closed to luna and reaches the synthesis input"
   assert.equal(seen[1].input.speaker, "luna");
   await generateSpeechForModel(fakeAi, TTS_FALLBACK_MODEL, "hello", null);
   assert.ok(!("speaker" in seen[2].input), "null voice keeps the provider default");
+});
+
+test("MiMo is a swappable narration engine with fail-closed voice selection", async () => {
+  const { selectTtsEngine, selectTtsVoice, voicesForModel, classifyTtsError, ttsChunkMax, TTS_MIMO_MODEL, TTS_MODEL, TTS_AURA_CHUNK_MAX } = await import("../src/tts.ts");
+  assert.equal(TTS_MIMO_MODEL, "xiaomimimo/mimo-2-5-tts");
+  assert.equal(selectTtsEngine("mimo-2-5-tts"), TTS_MIMO_MODEL);
+  assert.equal(selectTtsEngine(TTS_MIMO_MODEL), TTS_MIMO_MODEL);
+  assert.equal(selectTtsEngine(undefined), TTS_MODEL);
+  assert.equal(selectTtsEngine("aura-1"), "@cf/deepgram/aura-1");
+  assert.deepEqual([...voicesForModel(TTS_MIMO_MODEL)], ["Mia", "Chloe", "Milo", "Dean"]);
+  assert.equal(selectTtsVoice("Dean", TTS_MIMO_MODEL), "Dean");
+  assert.equal(selectTtsVoice("luna", TTS_MIMO_MODEL), "Mia");
+  assert.equal(selectTtsVoice(null, TTS_MIMO_MODEL), "Mia");
+  assert.equal(ttsChunkMax(TTS_MIMO_MODEL), TTS_MIMO_CHUNK_MAX);
+  assert.equal(TTS_MIMO_CHUNK_MAX, 3_500);
+  assert.equal(classifyTtsError(new Error("Wiro request failed (503).")).transient, true);
+  assert.equal(classifyTtsError(new Error("Wiro model run outlasted the sync wait")).transient, true);
+  assert.equal(classifyTtsError(new Error("Wiro request failed (401).")).transient, false);
+  assert.equal(classifyTtsError(new Error("Wiro balance exhausted")).category, "quota");
+  const concurrency = classifyTtsError(new Error("You have reached your concurrent task limit. With your current balance of $24.90, you can run up to 2 tasks at the same time."));
+  assert.equal(concurrency.transient, true);
+  assert.equal(concurrency.category, "upstream");
+
+  const { generateSpeechForModel } = await import("../src/index.ts");
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init = {}) => {
+    const target = String(url);
+    if (target === "https://cdn.example/out.wav") return new Response(wav(new Uint8Array([1, 2, 3, 4])), { status: 200 });
+    if (target.includes("/Run/xiaomimimo/mimo-2-5-tts/sync")) {
+      calls.push(JSON.parse(String(init.body || "{}")));
+      return new Response(JSON.stringify({ result: true, errors: [], tasklist: [{ pexit: "0", totalcost: "0", outputs: [{ url: "https://cdn.example/out.wav", contenttype: "audio/wav" }] }] }), { status: 200 });
+    }
+    throw new Error("unexpected " + target);
+  };
+  try {
+    const forbiddenAi = { run: async () => { throw new Error("Workers AI must not be called for MiMo"); } };
+    const bytes = await generateSpeechForModel(forbiddenAi, TTS_MIMO_MODEL, "hello", "Dean", 1, { apiKey: "test-key", apiSecret: "test-secret" });
+    assert.equal(new TextDecoder().decode(bytes.slice(0, 4)), "RIFF");
+    assert.equal(calls[0].voice, "Dean");
+    assert.equal(calls[0].outputFormat, "wav");
+    await assert.rejects(
+      generateSpeechForModel(forbiddenAi, TTS_MIMO_MODEL, "hello", "Dean", 1, undefined),
+      /not configured/,
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Wiro concurrency limits are waited out on Grok image and MiMo TTS submits", async () => {
+  const { generateGrokImage } = await import("../src/wiro.ts");
+  const { generateSpeechForModel } = await import("../src/index.ts");
+  const { TTS_MIMO_MODEL } = await import("../src/tts.ts");
+  const limited = () => new Response(JSON.stringify({
+    result: true,
+    errors: [{ code: 96, message: "You have reached your concurrent task limit. With your current balance of $24.90, you can run up to 2 tasks at the same time. Add funds to increase your limit." }],
+  }), { status: 200 });
+  const creds = { apiKey: "test-key", apiSecret: "test-secret" };
+  let grokSubmits = 0;
+  const grokFetch = async (url) => {
+    const target = String(url);
+    if (target === "https://api.wiro.ai/v1/Run/xai/grok-imagine-image-v2") {
+      grokSubmits++;
+      if (grokSubmits < 3) return limited();
+      return new Response(JSON.stringify({ result: true, taskid: "42", errors: [] }), { status: 200 });
+    }
+    if (target === "https://api.wiro.ai/v1/Task/Detail") return new Response(JSON.stringify({ result: true, errors: [], tasklist: [{ status: "task_postprocess_end", pexit: "0", totalcost: "0.02", outputs: [{ url: "https://cdn.example/g.jpg", contenttype: "image/jpeg" }] }] }), { status: 200 });
+    if (target === "https://cdn.example/g.jpg") return new Response(new Uint8Array([255, 216, 255, 224, 1]), { status: 200 });
+    throw new Error("unexpected " + target);
+  };
+  const started = Date.now();
+  const image = await generateGrokImage(creds, "a hearing room", grokFetch);
+  assert.equal(grokSubmits, 3);
+  assert.ok(Date.now() - started >= 2_500, "waits between resubmits (1s + 2s backoff)");
+  assert.equal(image.bytes[0], 255);
+
+  let mimoSubmits = 0;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const target = String(url);
+    if (target === "https://api.wiro.ai/v1/Run/xiaomimimo/mimo-2-5-tts/sync") {
+      mimoSubmits++;
+      if (mimoSubmits < 3) return limited();
+      return new Response(JSON.stringify({ result: true, errors: [], tasklist: [{ pexit: "0", totalcost: "0", outputs: [{ url: "https://cdn.example/a.wav", contenttype: "audio/wav" }] }] }), { status: 200 });
+    }
+    if (target === "https://cdn.example/a.wav") return new Response(wav(new Uint8Array([1, 2, 3, 4])), { status: 200 });
+    throw new Error("unexpected " + target);
+  };
+  try {
+    const forbiddenAi = { run: async () => { throw new Error("no Workers AI"); } };
+    const speech = await generateSpeechForModel(forbiddenAi, TTS_MIMO_MODEL, "hello", "Dean", 1, creds);
+    assert.equal(mimoSubmits, 3);
+    assert.equal(new TextDecoder().decode(speech.slice(0, 4)), "RIFF");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Wiro async cancellation, sync timeout, download failure, and exhausted concurrency waits surface clearly", async () => {
+  const { runWiroModelAsync, runWiroModelSync, generateGrokImage } = await import("../src/wiro.ts");
+  const creds = { apiKey: "test-key", apiSecret: "test-secret" };
+  const json = (body, status = 200) => new Response(JSON.stringify(body), { status });
+  let polls = 0;
+  await assert.rejects(runWiroModelAsync(creds, "xai/grok-imagine-image-v2", { prompt: "x" }, async (url) => {
+    const target = String(url);
+    if (target.endsWith("/Run/xai/grok-imagine-image-v2")) return json({ result: true, taskid: "9", errors: [] });
+    if (target.endsWith("/Task/Detail")) { polls++; return json({ result: true, errors: [], tasklist: [{ status: "task_cancel", pexit: "1" }] }); }
+    throw new Error("unexpected " + target);
+  }), /cancelled/);
+  assert.equal(polls, 1);
+  await assert.rejects(runWiroModelSync(creds, "xiaomimimo/mimo-2-5-tts", { prompt: "x" }, async () =>
+    json({ result: false, taskid: "77", errors: [] }, 504)), /outlasted.*77/);
+  await assert.rejects(generateGrokImage(creds, "x", async (url) => {
+    const target = String(url);
+    if (target.endsWith("/Run/xai/grok-imagine-image-v2")) return json({ result: true, taskid: "10", errors: [] });
+    if (target.endsWith("/Task/Detail")) return json({ result: true, errors: [], tasklist: [{ status: "task_postprocess_end", pexit: "0", totalcost: "0.04", outputs: [{ url: "https://cdn.example/z.jpg", contenttype: "image/jpeg" }] }] });
+    if (target === "https://cdn.example/z.jpg") return new Response("nope", { status: 403 });
+    throw new Error("unexpected " + target);
+  }), /download failed \(403\)/);
+  let submits = 0;
+  await assert.rejects(runWiroModelSync(creds, "xiaomimimo/mimo-2-5-tts", { prompt: "x" }, async () => {
+    submits++;
+    return json({ result: true, errors: [{ code: 96, message: "You have reached your concurrent task limit." }] });
+  }, 0), /concurrent task limit/);
+  assert.equal(submits, 1);
 });

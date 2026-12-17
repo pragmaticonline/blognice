@@ -283,7 +283,7 @@ paths:
     post:
       summary: Generate image (async)
       parameters: [{ name: blogId, in: path, required: true, schema: { type: string } }]
-      requestBody: { required: true, content: { application/json: { schema: { type: object, properties: { prompt: { type: string }, post_id: { type: integer }, style: { type: string, enum: [editorial-photo, editorial-illustration, cinematic, child-crayon, arcade-action, risograph, paper-collage, watercolor, minimal, auto] } } } } } }
+      requestBody: { required: true, content: { application/json: { schema: { type: object, properties: { prompt: { type: string }, post_id: { type: integer }, style: { type: string, enum: [editorial-photo, editorial-illustration, cinematic, child-crayon, arcade-action, risograph, paper-collage, watercolor, minimal, pepe-wojak, auto] } } } } } }
       responses: { '202': { description: Queued } }
   /api/v1/blogs/{blogId}/images/generations/{jobId}:
     get:

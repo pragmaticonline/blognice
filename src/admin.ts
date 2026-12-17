@@ -1719,6 +1719,7 @@ export function editorPage(
               <option value="paper-collage">Paper collage</option>
               <option value="watercolor">Watercolour illustration</option>
               <option value="minimal">Minimal</option>
+              <option value="pepe-wojak">Pepe and Wojak meme</option>
             </select>
             <label for="ai-prompt">Creative direction <span style="color:var(--muted)">(optional override)</span></label>
             <textarea id="ai-prompt" maxlength="1200" rows="5" placeholder="Leave blank to use this post. Enter a direction to use it instead, for example: a lone night-shift train driver in a fluorescent cab…"></textarea>
@@ -3061,7 +3062,7 @@ curl -X PATCH ${base}/blogs/${exampleBlogId}/posts/POST_ID \\
 curl -X POST ${base}/blogs/${exampleBlogId}/images/generations \\
   -H "Authorization: Bearer YOUR_KEY" -H "Content-Type: application/json" \\
   -d '{"prompt":"A portrait of a watchmaker at work","style":"editorial-photo"}'
-# or from an existing post: -d '{"post_id":POST_ID,"style":"auto"}'  # styles: editorial-photo, editorial-illustration, cinematic, child-crayon, arcade-action, risograph, paper-collage, watercolor, minimal, auto
+# or from an existing post: -d '{"post_id":POST_ID,"style":"auto"}'  # styles: editorial-photo, editorial-illustration, cinematic, child-crayon, arcade-action, risograph, paper-collage, watercolor, minimal, pepe-wojak, auto
 curl ${base}/blogs/${exampleBlogId}/images/generations/IMAGE_JOB_ID \\
   -H "Authorization: Bearer YOUR_KEY"
 

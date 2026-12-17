@@ -745,3 +745,165 @@ test("staff TTS speed switch persists and gates by role", async () => {
     await mf.dispose();
   }
 });
+
+test("staff TTS samples can render via the MiMo pilot without touching Workers AI or the active engine", async () => {
+  const staffApp = typeof staffModule.request === "function" ? staffModule : staffModule.default;
+  const mf = new Miniflare({ modules: true, script: "export default { fetch() { return new Response('ok') } }", d1Databases: { DB: "staff-tts-mimo" } });
+  const originalFetch = globalThis.fetch;
+  const sampleWav = (() => {
+    const bytes = new Uint8Array(48);
+    const view = new DataView(bytes.buffer);
+    for (const [offset, text] of [[0, "RIFF"], [8, "WAVE"], [12, "fmt ", ], [36, "data"]])
+      for (let i = 0; i < text.length; i++) bytes[offset + i] = text.charCodeAt(i);
+    view.setUint32(4, 40, true);
+    view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+    view.setUint32(24, 24_000, true); view.setUint32(28, 48_000, true);
+    view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+    view.setUint32(40, 4, true);
+    return bytes;
+  })();
+  try {
+    const db = await mf.getD1Database("DB");
+    const baseSchema = readFileSync(new URL("../schema.sql", import.meta.url), "utf8");
+    for (const s of baseSchema.replace(/^[ \t]*--.*(?:\r?\n|$)/gm, "").split(/;\s*(?=\r?\n|$)/).map((v) => v.trim()).filter(Boolean)) await db.prepare(s).run();
+    const now = Math.floor(Date.now() / 1000);
+    const adminAccess = await accessFixture("staff|mimoadmin", "mimoadmin@blognice.com");
+    await db.prepare("INSERT INTO staff_users (subject, email, role, active, created_at, updated_at) VALUES ('staff|mimoadmin','mimoadmin@blognice.com','admin',1,?,?)").bind(now, now).run();
+    const wiroCalls = [];
+    globalThis.fetch = async (url, init = {}) => {
+      const target = String(url);
+      if (target.endsWith("/cdn-cgi/access/certs")) return new Response(JSON.stringify({ keys: [adminAccess.publicJwk] }), { status: 200 });
+      if (target === "https://cdn.wiro.ai/sample.wav") return new Response(sampleWav, { status: 200, headers: { "content-type": "audio/wav" } });
+      if (target.startsWith("https://api.wiro.ai/v1/Run/")) {
+        wiroCalls.push({ url: target, headers: init.headers || {}, body: JSON.parse(String(init.body || "{}")) });
+        return new Response(JSON.stringify({
+          result: true, errors: [],
+          tasklist: [{ id: "1", status: "task_postprocess_end", pexit: "0", totalcost: "0.00042", outputs: [{ name: "0.wav", contenttype: "audio/wav", url: "https://cdn.wiro.ai/sample.wav" }] }],
+        }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      throw new Error("unexpected " + target);
+    };
+    let aiCalls = 0;
+    const aiForbidden = { run: async () => { aiCalls++; throw new Error("Workers AI must not be called for MiMo samples"); } };
+    const env = { DB: db, AI: aiForbidden, WIRO_API_KEY: "test-wiro-key", ACCESS_TEAM_DOMAIN: "team.cloudflareaccess.com", ACCESS_AUD: "staff-audience" };
+    const sample = (body, overrides = {}) => staffApp.request(new Request("https://staff.blognice.test/api/tts-test", {
+      method: "POST",
+      headers: { "Cf-Access-Jwt-Assertion": adminAccess.token, Origin: "https://staff.blognice.test", "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }), undefined, { ...env, ...overrides });
+    let res = await sample({ text: "AI is useful.", engine: "mimo", voice: "Chloe" });
+    assert.equal(res.status, 200, "MiMo pilot sample serves");
+    assert.match(res.headers.get("content-type") || "", /audio\/wav/);
+    assert.equal(new TextDecoder().decode((await res.arrayBuffer()).slice(0, 4)), "RIFF");
+    assert.equal(wiroCalls.length, 1);
+    assert.equal(wiroCalls[0].url, "https://api.wiro.ai/v1/Run/xiaomimimo/mimo-2-5-tts/sync");
+    assert.equal(wiroCalls[0].body.prompt, "AI is useful.");
+    assert.equal(wiroCalls[0].body.voice, "Chloe");
+    assert.equal(wiroCalls[0].body.outputFormat, "wav");
+    assert.equal(wiroCalls[0].headers["x-api-key"], "test-wiro-key");
+    assert.equal(aiCalls, 0, "MiMo samples never call Workers AI");
+    // Unknown voices fail closed to the MiMo default.
+    res = await sample({ text: "AI is useful.", engine: "mimo", voice: "bogus" });
+    assert.equal(res.status, 200);
+    assert.equal(wiroCalls[1].body.voice, "Mia");
+    // Signature-based projects sign with HMAC-SHA256 when a secret is set.
+    res = await sample({ text: "AI is useful.", engine: "mimo" }, { WIRO_API_SECRET: "test-wiro-secret" });
+    assert.equal(res.status, 200);
+    assert.match(wiroCalls[2].headers["x-signature"] || "", /^[0-9a-f]{64}$/);
+    assert.ok(wiroCalls[2].headers["x-nonce"]);
+    // Without a key the pilot fails closed with a config error, no upstream call.
+    const before = wiroCalls.length;
+    res = await sample({ text: "AI is useful.", engine: "mimo" }, { WIRO_API_KEY: undefined });
+    assert.equal(res.status, 503);
+    assert.match((await res.json()).error || "", /MiMo/);
+    assert.equal(wiroCalls.length, before);
+    // The pilot is samples-only: the stored narration engine stays unset.
+    const stored = await db.prepare("SELECT value FROM platform_settings WHERE key = 'tts.engine'").first();
+    assert.equal(stored?.value ?? null, null);
+  } finally {
+    globalThis.fetch = originalFetch;
+    await mf.dispose();
+  }
+});
+
+test("staff can switch the active narration engine to MiMo with Dean voice and back", async () => {
+  const staffApp = typeof staffModule.request === "function" ? staffModule : staffModule.default;
+  const mf = new Miniflare({ modules: true, script: "export default { fetch() { return new Response('ok') } }", d1Databases: { DB: "staff-tts-mimo-engine" } });
+  const originalFetch = globalThis.fetch;
+  const sampleWav = (() => {
+    const bytes = new Uint8Array(48);
+    const view = new DataView(bytes.buffer);
+    for (const [offset, text] of [[0, "RIFF"], [8, "WAVE"], [12, "fmt "], [36, "data"]])
+      for (let i = 0; i < text.length; i++) bytes[offset + i] = text.charCodeAt(i);
+    view.setUint32(4, 40, true);
+    view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+    view.setUint32(24, 24_000, true); view.setUint32(28, 48_000, true);
+    view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+    view.setUint32(40, 4, true);
+    return bytes;
+  })();
+  try {
+    const db = await mf.getD1Database("DB");
+    const baseSchema = readFileSync(new URL("../schema.sql", import.meta.url), "utf8");
+    for (const s of baseSchema.replace(/^[ \t]*--.*(?:\r?\n|$)/gm, "").split(/;\s*(?=\r?\n|$)/).map((v) => v.trim()).filter(Boolean)) await db.prepare(s).run();
+    const now = Math.floor(Date.now() / 1000);
+    const adminAccess = await accessFixture("staff|mimoengine", "mimoengine@blognice.com");
+    await db.prepare("INSERT INTO staff_users (subject, email, role, active, created_at, updated_at) VALUES ('staff|mimoengine','mimoengine@blognice.com','admin',1,?,?)").bind(now, now).run();
+    await db.prepare("INSERT INTO platform_settings (key, value, updated_at) VALUES ('tts.engine','mimo-2-5-tts',?),('tts.voice','Dean',?)").bind(now, now).run();
+    const wiroCalls = [];
+    globalThis.fetch = async (url, init = {}) => {
+      const target = String(url);
+      if (target.endsWith("/cdn-cgi/access/certs")) return new Response(JSON.stringify({ keys: [adminAccess.publicJwk] }), { status: 200 });
+      if (target === "https://cdn.wiro.ai/sample.wav") return new Response(sampleWav, { status: 200 });
+      if (target.startsWith("https://api.wiro.ai/v1/Run/")) {
+        wiroCalls.push(JSON.parse(String(init.body || "{}")));
+        return new Response(JSON.stringify({ result: true, errors: [], tasklist: [{ pexit: "0", totalcost: "0", outputs: [{ url: "https://cdn.wiro.ai/sample.wav", contenttype: "audio/wav" }] }] }), { status: 200 });
+      }
+      throw new Error("unexpected " + target);
+    };
+    let aiCalls = 0;
+    const env = {
+      DB: db,
+      AI: { run: async () => { aiCalls++; throw new Error("Workers AI must not be called while MiMo is active"); } },
+      WIRO_API_KEY: "test-wiro-key", WIRO_API_SECRET: "test-wiro-secret",
+      ACCESS_TEAM_DOMAIN: "team.cloudflareaccess.com", ACCESS_AUD: "staff-audience",
+    };
+    const call = (path, init = {}) => staffApp.request(new Request(`https://staff.blognice.test${path}`, {
+      headers: { "Cf-Access-Jwt-Assertion": adminAccess.token, Origin: "https://staff.blognice.test", "content-type": "application/json" },
+      ...init,
+    }), undefined, env);
+    // Active-engine samples render via MiMo as Dean, with no engine field sent.
+    let res = await call("/api/tts-test", { method: "POST", body: JSON.stringify({ text: "AI is useful." }) });
+    assert.equal(res.status, 200, "active MiMo engine serves samples");
+    assert.equal(wiroCalls[0].voice, "Dean");
+    assert.equal(aiCalls, 0);
+    // Active-MiMo samples also work when the staff Worker has no AI binding.
+    res = await staffApp.request(new Request("https://staff.blognice.test/api/tts-test", {
+      method: "POST",
+      headers: { "Cf-Access-Jwt-Assertion": adminAccess.token, Origin: "https://staff.blognice.test", "content-type": "application/json" },
+      body: JSON.stringify({ text: "AI is useful." }),
+    }), undefined, { ...env, AI: undefined });
+    assert.equal(res.status, 200, "active MiMo samples do not need the Workers AI binding");
+    assert.equal(wiroCalls.length, 2);
+    res = await call("/api/tts-engine");
+    assert.deepEqual(await res.json(), { engine: "mimo-2-5-tts" });
+    // Swappable back to Aura and forth again through the same switch.
+    res = await call("/api/tts-engine", { method: "POST", body: JSON.stringify({ engine: "aura-1" }) });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { engine: "aura-1" });
+    res = await call("/api/tts-engine", { method: "POST", body: JSON.stringify({ engine: "mimo-2-5-tts" }) });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { engine: "mimo-2-5-tts" });
+    // Voice names canonicalize case under MiMo and reject Aura-only voices.
+    res = await call("/api/tts-voice", { method: "POST", body: JSON.stringify({ voice: "dean" }) });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { voice: "Dean" });
+    const storedVoice = await db.prepare("SELECT value FROM platform_settings WHERE key = 'tts.voice'").first();
+    assert.equal(storedVoice.value, "Dean");
+    res = await call("/api/tts-voice", { method: "POST", body: JSON.stringify({ voice: "luna" }) });
+    assert.equal(res.status, 400);
+  } finally {
+    globalThis.fetch = originalFetch;
+    await mf.dispose();
+  }
+});
