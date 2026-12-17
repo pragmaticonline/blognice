@@ -307,7 +307,7 @@ export const BLOGNICE_MCP_TOOLS: McpTool[] = [
   },
   {
     name: "blognice_generate_image",
-    description: "Generate an editorial image via Workers AI (credit-gated, paid plan). Provide prompt+style or post_id. Styles: editorial-photo, editorial-illustration, cinematic, child-crayon, arcade-action, risograph, paper-collage, watercolor, minimal, auto.",
+    description: "Generate an editorial image via Workers AI (credit-gated, paid plan). Provide prompt+style or post_id. Styles: editorial-photo, editorial-illustration, cinematic, child-crayon, arcade-action, risograph, paper-collage, watercolor, minimal, pepe-wojak, auto.",
     inputSchema: { type: "object", properties: { blogId: { type: "string" }, prompt: { type: "string" }, style: { type: "string" }, post_id: { type: "integer" } }, required: [ "blogId"] },
     annotations: { title: "Generate image", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   

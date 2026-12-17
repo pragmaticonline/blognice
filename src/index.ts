@@ -187,10 +187,12 @@ import {
   buildFallbackBrief,
   buildImagePrompt,
   buildSourceContext,
+  buildGrokImagePrompt,
   type ImageContextMode,
   type ImageStyle,
 } from "./ai-image";
-import { applyPronunciations, assertEnglishText, buildAudioPrompts, classifyTtsError, mergeWav, narrationSections, pronunciationReplacements, readTtsEngineSetting, readTtsSpeedSetting, readTtsVoiceSetting, selectTtsEngine, selectTtsSpeed, selectTtsVoice, spedUpWav, ttsChunkMax, ttsStreamToBytes, validWavAudio, wavAssembly, TTS_DEPRECATED_MODEL, TTS_HARD_PAUSE, TTS_MODEL, TTS_PLAYBACK_SPEED, TTS_RETRY_DELAYS, TTS_TRUNCATED_RETRY_DELAYS, TTS_SOFT_PAUSE, TTS_TEXT_MAX } from "./tts";
+import { applyPronunciations, assertEnglishText, buildAudioPrompts, classifyTtsError, mergeWav, narrationSections, pronunciationReplacements, readTtsEngineSetting, readTtsSpeedSetting, readTtsVoiceSetting, selectTtsEngine, selectTtsSpeed, selectTtsVoice, spedUpWav, ttsChunkMax, ttsStreamToBytes, validWavAudio, wavAssembly, TTS_DEPRECATED_MODEL, TTS_HARD_PAUSE, TTS_MODEL, TTS_PLAYBACK_SPEED, TTS_RETRY_DELAYS, TTS_TRUNCATED_RETRY_DELAYS, TTS_SOFT_PAUSE, TTS_TEXT_MAX, TTS_MIMO_MODEL } from "./tts";
+import { generateMimoSpeech, generateGrokImage, selectMimoVoice, MIMO_TTS_MODEL_SLUG, GROK_IMAGINE_MODEL_SLUG, type WiroCredentials } from "./wiro";
 import {
   archivePreviousDay,
   archivePreviousDayAffiliateEvents,
@@ -240,6 +242,8 @@ type Bindings = {
   MEDIA: R2Bucket; // image uploads and generated narration
   ASSETS: R2Bucket; // public assets (press kit, etc.)
   AI: Ai; // Cloudflare Workers AI image and speech generation
+  WIRO_API_KEY?: string; // secret; MiMo narration via Wiro (wrangler secret put WIRO_API_KEY)
+  WIRO_API_SECRET?: string; // secret; required when the Wiro project uses signature auth
   AUDIO_QUEUE: Queue<AudioJobMessage | ImageJobMessage>; // queued AI media jobs
   INDEXNOW_QUEUE?: Queue<IndexNowMessage>; // search-engine discovery notifications
   EMAIL_QUEUE?: Queue<EmailJobMessage | EmailFanoutMessage>; // queued transactional email jobs
@@ -4952,13 +4956,27 @@ app.post("/admin/b/:blogId/upload", async (c) => {
 });
 
 // One speech segment on a chosen engine. Both Aura engines are requested
+function wiroCredentialsOf(env: Bindings): WiroCredentials | undefined {
+  return env.WIRO_API_KEY ? { apiKey: env.WIRO_API_KEY, apiSecret: env.WIRO_API_SECRET } : undefined;
+}
+
 // as linear16-in-wav so segments stay WAV-shaped and merge with the same
 // pipeline (one engine per job, so formats never mix). Job manifests created
 // before the MeloTTS deprecation name that model; remap them to the current
 // engine instead of failing on error 5028. A null voice keeps the provider
 // default speaker; job builds always resolve one through selectTtsVoice.
-export async function generateSpeechForModel(ai: Ai, model: string, prompt: string, voice: string | null = null, speed: number = TTS_PLAYBACK_SPEED): Promise<Uint8Array> {
+export async function generateSpeechForModel(ai: Ai, model: string, prompt: string, voice: string | null = null, speed: number = TTS_PLAYBACK_SPEED, wiroCredentials?: WiroCredentials): Promise<Uint8Array> {
   const effectiveModel = model === TTS_DEPRECATED_MODEL ? TTS_MODEL : model;
+  if (effectiveModel === MIMO_TTS_MODEL_SLUG) {
+    if (!wiroCredentials?.apiKey) throw new Error("MiMo narration is not configured (WIRO_API_KEY secret is not set).");
+    const generated = await generateMimoSpeech(wiroCredentials, prompt, selectMimoVoice(voice));
+    const bytes = spedUpWav(generated.bytes, selectTtsSpeed(speed));
+    if (!bytes.byteLength) throw new Error("The model returned no audio.");
+    const riff = bytes.length >= 4 && bytes[0] === 82 && bytes[1] === 73 && bytes[2] === 70 && bytes[3] === 70;
+    if (!riff) throw new Error("The MiMo model returned non-WAV audio.");
+    if (!validWavAudio(bytes)) throw new Error("The speech model returned truncated WAV audio.");
+    return bytes;
+  }
   const generated = await (ai as any).run(effectiveModel, voice ? { text: prompt, speaker: voice, encoding: "linear16", container: "wav" } : { text: prompt, encoding: "linear16", container: "wav" });
   const bytes = spedUpWav(await ttsStreamToBytes(generated), selectTtsSpeed(speed));
   if (!bytes.byteLength) throw new Error("The model returned no audio.");
@@ -4972,7 +4990,7 @@ export async function generateSpeechForModel(ai: Ai, model: string, prompt: stri
 // Generate narration once, persist it to R2, and attach it to a saved post.
 // Regeneration is deliberately a remove-then-generate flow, preventing an
 // accidental click from replacing approved narration or consuming AI usage.
-async function generateSpeechWithRetry(ai: Ai, prompt: string, model: string = TTS_MODEL, voice: string | null = null, speed: number = TTS_PLAYBACK_SPEED): Promise<Uint8Array> {
+async function generateSpeechWithRetry(ai: Ai, prompt: string, model: string = TTS_MODEL, voice: string | null = null, speed: number = TTS_PLAYBACK_SPEED, wiroCredentials?: WiroCredentials): Promise<Uint8Array> {
   // Longer spacing helps a retry escape the same temporarily unhealthy model
   // instance instead of exhausting every attempt in one short burst.
   // 3043 is an intermittent upstream failure. Keep the retry window focused
@@ -4981,10 +4999,10 @@ async function generateSpeechWithRetry(ai: Ai, prompt: string, model: string = T
   let secondWind = false;
   for (let attempt = 0; ; attempt++) {
     try {
-      return await generateSpeechForModel(ai, model, prompt, voice, speed);
+      return await generateSpeechForModel(ai, model, prompt, voice, speed, wiroCredentials);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      if (classifyTtsError(error).category === "quota") throw new Error("Workers AI narration quota reached (3036). Please try again after the daily limit resets or upgrade your Workers AI plan.");
+      if (classifyTtsError(error).category === "quota") throw new Error(model === TTS_MIMO_MODEL ? "MiMo narration quota or balance reached on Wiro. Top up Wiro credits or switch the narration engine back to Aura in staff settings." : "Workers AI narration quota reached (3036). Please try again after the daily limit resets or upgrade your Workers AI plan.");
       const transient = classifyTtsError(error).transient;
       if (transient && attempt >= delays.length && !secondWind && /truncated WAV/i.test(message)) {
         secondWind = true;
@@ -5024,17 +5042,17 @@ function splitSpeechPrompt(prompt: string): [string, string] | null {
 // after normal retries, split that segment at a natural boundary and assemble
 // the two successful WAV responses. This is deliberately bounded to avoid
 // hiding permanent model failures or creating unbounded recursive work.
-async function generateSpeechWithRecovery(ai: Ai, prompt: string, depth = 0, model: string = TTS_MODEL, voice: string | null = null, speed: number = TTS_PLAYBACK_SPEED): Promise<Uint8Array> {
+async function generateSpeechWithRecovery(ai: Ai, prompt: string, depth = 0, model: string = TTS_MODEL, voice: string | null = null, speed: number = TTS_PLAYBACK_SPEED, wiroCredentials?: WiroCredentials): Promise<Uint8Array> {
   try {
-    return await generateSpeechWithRetry(ai, prompt, model, voice, speed);
+    return await generateSpeechWithRetry(ai, prompt, model, voice, speed, wiroCredentials);
   } catch (error) {
     const parts = depth < 3 && prompt.length >= 120 && classifyTtsError(error).transient
       ? splitSpeechPrompt(prompt)
       : null;
     if (!parts) throw error;
-    const first = await generateSpeechWithRecovery(ai, parts[0], depth + 1, model, voice, speed);
+    const first = await generateSpeechWithRecovery(ai, parts[0], depth + 1, model, voice, speed, wiroCredentials);
     await new Promise((resolve) => setTimeout(resolve, 350));
-    const second = await generateSpeechWithRecovery(ai, parts[1], depth + 1, model, voice, speed);
+    const second = await generateSpeechWithRecovery(ai, parts[1], depth + 1, model, voice, speed, wiroCredentials);
     return mergeWav([first, second]);
   }
 }
@@ -5085,7 +5103,7 @@ async function processAudioJob(env: Bindings, jobKey: string): Promise<void> {
       });
       const synthesize = async () => {
         if (index > 0) await new Promise((resolve) => setTimeout(resolve, 350));
-        const fresh = await generateSpeechWithRecovery(env.AI, job.prompts[index].text, 0, job.model ?? TTS_MODEL, job.voice ?? null, jobSpeed);
+        const fresh = await generateSpeechWithRecovery(env.AI, job.prompts[index].text, 0, job.model ?? TTS_MODEL, job.voice ?? null, jobSpeed, wiroCredentialsOf(env));
         // Fail fast on cut audio: inside the retry/split window the segment
         // is retried and split, and poison never reaches the checkpoint.
         if (!validWavAudio(fresh)) throw new Error("The speech model returned truncated WAV audio.");
@@ -5225,7 +5243,7 @@ async function createAudioJob(env: Bindings, tenant: Tenant, post: Pick<Post, "i
   const jobModel = selectTtsEngine(await readTtsEngineSetting(env.DB));
   const jobVoice = selectTtsVoice(await readTtsVoiceSetting(env.DB), jobModel);
   const jobSpeed = selectTtsSpeed(await readTtsSpeedSetting(env.DB));
-  const prompts = buildAudioPrompts(preparedTitle, preparedBody, ttsChunkMax(jobModel));
+  const prompts = buildAudioPrompts(preparedTitle, preparedBody, ttsChunkMax(jobModel), jobModel === TTS_MIMO_MODEL);
   const jobId = crypto.randomUUID();
   const jobKey = `${tenant.id}/.audio-jobs/${jobId}.json`;
   const checkpointHash = await sha256hex(`${jobModel}\n${jobVoice}\n${jobSpeed}\n${preparedTitle}\n${preparedBody}`);
@@ -5301,7 +5319,7 @@ app.post("/admin/b/:blogId/audio/:id", async (c) => {
     const jobModel = selectTtsEngine(await readTtsEngineSetting(c.env.DB));
     const jobVoice = selectTtsVoice(await readTtsVoiceSetting(c.env.DB), jobModel);
     const jobSpeed = selectTtsSpeed(await readTtsSpeedSetting(c.env.DB));
-    const prompts = buildAudioPrompts(preparedTitle, preparedBody, ttsChunkMax(jobModel));
+    const prompts = buildAudioPrompts(preparedTitle, preparedBody, ttsChunkMax(jobModel), jobModel === TTS_MIMO_MODEL);
     jobId = crypto.randomUUID();
     const jobKey = `${ctx.tenant.id}/.audio-jobs/${jobId}.json`;
     const checkpointHash = await sha256hex(`${jobModel}\n${jobVoice}\n${jobSpeed}\n${preparedTitle}\n${preparedBody}`);
@@ -5680,7 +5698,7 @@ async function releaseTerminalAudioGeneration(env: Bindings, jobKey: string): Pr
 
 const AI_REQUEST_MAX = 64 * 1024;
 const IMAGE_STYLES = new Set<ImageStyle>([
-  "editorial-photo", "editorial-illustration", "cinematic", "child-crayon", "arcade-action", "risograph", "paper-collage", "watercolor", "minimal", "auto",
+  "editorial-photo", "editorial-illustration", "cinematic", "child-crayon", "arcade-action", "risograph", "paper-collage", "watercolor", "minimal", "pepe-wojak", "auto",
 ]);
 
 function oversizedAiRequest(request: Request): boolean {
@@ -5702,7 +5720,7 @@ async function createVisualBrief(env: Bindings, source: string, tenantId: number
       messages: [
         {
           role: "system",
-          content: `You are an art director writing a prompt for FLUX.2. Produce one concise visual brief of 80–160 words using this order: Subject and action, Style, Composition, Context. Put the main subject and action first. Translate titles into visual concepts; never turn the title into visible lettering. Never name or depict a real person, public figure, celebrity, or politician: if the source is about a real-world figure, replace them with a generic fictional person in the same role (for example, "a senior politician in a dark suit at a podium") with no name and no recognizable likeness. The final image must contain no text of any kind — no words, letters, numbers, or watermark-like marks — so if a scene would normally show writing (signs, screens, books, packaging, clothing prints, labels), describe those surfaces as blank. Choose concrete, specific visual details and a subject-appropriate physical scene or visual metaphor. Make the image work as a 16:9 editorial thumbnail with one dominant focal subject. Do not propose screens, browser windows, websites, article pages, documents, books, signs, posters, charts, logos, or interface mockups. Return only the brief, without headings or commentary.`,
+          content: `You are an art director writing a prompt for FLUX.2. Produce one concise visual brief of 80–160 words using this order: Subject and action, Style, Composition, Context. Put the main subject and action first. Translate titles into visual concepts; never turn the title into visible lettering. Never name or depict a real person, public figure, celebrity, or politician: if the source is about a real-world figure, replace them with a generic fictional person in the same role (for example, "a senior politician in a dark suit at a podium") with no name and no recognizable likeness. The final image must contain no text of any kind — no words, letters, numbers, or watermark-like marks — so if a scene would normally show writing (signs, screens, books, packaging, clothing prints, labels), describe those surfaces as blank. Never propose a headline, title card, caption, text panel, article or newspaper layout, infographic, or any other text-bearing composition. Choose concrete, specific visual details and a subject-appropriate physical scene or visual metaphor. Make the image work as a 16:9 editorial thumbnail with one dominant focal subject. Do not propose screens, browser windows, websites, article pages, documents, books, signs, posters, charts, logos, or interface mockups. Return only the brief, without headings or commentary.`,
         },
         { role: "user", content: source },
       ],
@@ -5736,26 +5754,58 @@ async function runFlux2Klein(ai: Ai, prompt: string) {
   });
 }
 
-async function generateImageAsset(env: Bindings, tenant: Tenant, source: string, style: ImageStyle) {
+export async function generateImageAsset(env: Bindings, tenant: Tenant, source: string, style: ImageStyle) {
   const visualBrief = await createVisualBrief(env, source, tenant.id);
   let prompt = buildImagePrompt(visualBrief.brief, style);
-  let generated: any;
-  try {
-    generated = await runFlux2Klein(env.AI, prompt);
-  } catch (e: any) {
-    const msg = String(e?.message || e);
-    if (/3030|flagged|content policy/i.test(msg)) {
-      const safeBrief = visualBrief.brief.replace(/crash|gore|violence|dead|killed|blood/gi, "incident").slice(0, 800);
-      prompt = buildImagePrompt(safeBrief || "editorial illustration of news topic, calm professional scene", style);
-      generated = await runFlux2Klein(env.AI, prompt);
-    } else throw e;
+  let grokBrief = visualBrief.brief;
+  const safePrompt = () => {
+    const safeBrief = visualBrief.brief.replace(/crash|gore|violence|dead|killed|blood/gi, "incident").slice(0, 800);
+    grokBrief = safeBrief || "editorial illustration of news topic, calm professional scene";
+    return buildImagePrompt(grokBrief, style);
+  };
+  let bytes: Uint8Array | null = null;
+  let generatedBy: string = AI_IMAGE_MODEL;
+  // Wiro Grok Imagine first when configured; Workers AI Flux is the
+  // automatic fallback on any Wiro failure (or when no key is set).
+  const wiroCredentials = wiroCredentialsOf(env);
+  if (wiroCredentials) {
+    for (let attempt = 0; attempt < 2 && !bytes; attempt++) {
+      try {
+        const generated = await generateGrokImage(wiroCredentials, buildGrokImagePrompt(grokBrief, style));
+        bytes = generated.bytes;
+        generatedBy = GROK_IMAGINE_MODEL_SLUG;
+      } catch (e: any) {
+        const msg = String(e?.message || e);
+        if (attempt === 0 && /3030|flagged|content policy|moderation|rejected|safety/i.test(msg)) {
+          prompt = safePrompt();
+          continue;
+        }
+        console.warn(JSON.stringify({ message: "Wiro Grok Imagine generation failed; falling back to Workers AI Flux", error: msg, tenantId: tenant.id }));
+        break;
+      }
+    }
   }
-  if (!generated.image) throw new Error("The model returned no image.");
-  const bytes = Uint8Array.from(atob(generated.image), (char) => char.charCodeAt(0));
-  const key = `${tenant.id}/${Date.now()}-${crypto.randomUUID().slice(0, 8)}-ai.jpg`;
+  if (!bytes) {
+    let generated: any;
+    try {
+      generated = await runFlux2Klein(env.AI, prompt);
+    } catch (e: any) {
+      const msg = String(e?.message || e);
+      if (/3030|flagged|content policy/i.test(msg)) {
+        prompt = safePrompt();
+        generated = await runFlux2Klein(env.AI, prompt);
+      } else throw e;
+    }
+    if (!generated.image) throw new Error("The model returned no image.");
+    bytes = Uint8Array.from(atob(generated.image), (char) => char.charCodeAt(0));
+    generatedBy = AI_IMAGE_MODEL;
+  }
+  const isPng = bytes.length >= 4 && bytes[0] === 137 && bytes[1] === 80 && bytes[2] === 78 && bytes[3] === 71;
+  const extension = isPng ? "png" : "jpg";
+  const key = `${tenant.id}/${Date.now()}-${crypto.randomUUID().slice(0, 8)}-ai.${extension}`;
   await env.MEDIA.put(key, bytes, {
-    httpMetadata: { contentType: "image/jpeg", cacheControl: "public, max-age=31536000, immutable" },
-    customMetadata: { originalName: "AI generated image.jpg", generatedBy: AI_IMAGE_MODEL },
+    httpMetadata: { contentType: isPng ? "image/png" : "image/jpeg", cacheControl: "public, max-age=31536000, immutable" },
+    customMetadata: { originalName: `AI generated image.${extension}`, generatedBy },
   });
   const url = `/media/${key}`;
   return { key, url, markdown: `![Generated image](${url})`, generated: true, briefFallback: visualBrief.fallback };

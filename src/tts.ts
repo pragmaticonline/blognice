@@ -1,3 +1,5 @@
+import { MIMO_DEFAULT_VOICE, MIMO_TTS_MODEL_SLUG, MIMO_VOICES } from "./wiro";
+
 export const TTS_MODEL = "@cf/deepgram/aura-2-en" as const;
 export const TTS_FALLBACK_MODEL = "@cf/deepgram/aura-1" as const;
 // Deprecated 2026-11-20 (error 5028); kept only so in-flight job manifests
@@ -7,6 +9,9 @@ export const TTS_ENGINE_AURA = "aura-1" as const;
 export const TTS_ENGINE_AURA2 = "aura-2-en" as const;
 // Legacy stored staff-switch value; selectTtsEngine maps it to TTS_MODEL.
 export const TTS_ENGINE_MELOTTS = "melotts" as const;
+export const TTS_ENGINE_MIMO = "mimo-2-5-tts" as const;
+// MiMo 2.5 TTS via Wiro; selectable in the same staff switch as the Aura engines.
+export const TTS_MIMO_MODEL = MIMO_TTS_MODEL_SLUG;
 export const TTS_ENGINE_SETTING_KEY = "tts.engine" as const;
 
 // Reads the staff backend switch. Null when unset or when the settings table
@@ -23,7 +28,8 @@ export async function readTtsEngineSetting(db: D1Database): Promise<string | nul
 // Staff backend switch: which engine renders narration. Anything unset or
 // unrecognized fails closed to the current engine; only the exact switch
 // value opts into the fallback model.
-export function selectTtsEngine(stored: string | null | undefined): typeof TTS_MODEL | typeof TTS_FALLBACK_MODEL {
+export function selectTtsEngine(stored: string | null | undefined): typeof TTS_MODEL | typeof TTS_FALLBACK_MODEL | typeof TTS_MIMO_MODEL {
+  if (stored === TTS_ENGINE_MIMO || stored === TTS_MIMO_MODEL) return TTS_MIMO_MODEL;
   return stored === TTS_ENGINE_AURA ? TTS_FALLBACK_MODEL : TTS_MODEL;
 }
 
@@ -37,7 +43,13 @@ export const TTS_DEFAULT_VOICE = "luna" as const;
 export function auraVoicesForModel(model: string): readonly string[] {
   return model === TTS_FALLBACK_MODEL ? AURA_VOICES : AURA2_VOICES;
 }
+export function voicesForModel(model: string): readonly string[] {
+  return model === TTS_MIMO_MODEL ? MIMO_VOICES : auraVoicesForModel(model);
+}
 export function selectTtsVoice(stored: string | null | undefined, model: string = TTS_MODEL): string {
+  if (model === TTS_MIMO_MODEL) {
+    return (MIMO_VOICES as readonly string[]).includes(stored ?? "") ? (stored as string) : MIMO_DEFAULT_VOICE;
+  }
   return auraVoicesForModel(model).includes(stored ?? "") ? (stored as string) : TTS_DEFAULT_VOICE;
 }
 export async function readTtsVoiceSetting(db: D1Database): Promise<string | null> {
@@ -87,7 +99,12 @@ export const TTS_CHUNK_MAX = 3_500;
 // Deepgram Aura rejects inputs over 2000 characters (error 8007), so jobs
 // on either Aura engine must pack smaller segments than MeloTTS jobs did.
 export const TTS_AURA_CHUNK_MAX = 2_000;
+// MiMo packs whole sentences into prompts up to this size: comfortably
+// under its 8K output-token cap (~320s of audio), whose split-recovery in
+// the speech pipeline absorbs any segment that still runs over.
+export const TTS_MIMO_CHUNK_MAX = 3_500;
 export function ttsChunkMax(model: string): number {
+  if (model === TTS_MIMO_MODEL) return TTS_MIMO_CHUNK_MAX;
   return model === TTS_FALLBACK_MODEL || model === TTS_MODEL ? TTS_AURA_CHUNK_MAX : TTS_CHUNK_MAX;
 }
 export const TTS_TEXT_MAX = 20_000;
@@ -129,6 +146,20 @@ export function classifyTtsError(error: unknown, emptyAudio = false): TtsErrorIn
   // here — parseWav accepts it as complete.
   if (code === "3040" || code === "3043" || /internal server error|temporar|timeout|overload|unavailable|truncated WAV/i.test(details)) {
     return { transient: true, category: /timeout/i.test(details) ? "timeout" : "upstream", code };
+  }
+  // Concurrency rejections mention the prepaid balance, but waiting frees
+  // a slot — transient, not quota. Checked before the Wiro gate because the
+  // upstream message itself does not contain the word "Wiro". (The Wiro
+  // client already waits out code 96 on submit; this covers waits that
+  // still exhaust.)
+  if (/concurrent/i.test(details)) return { transient: true, category: "upstream", code };
+  // Wiro/MiMo failures carry HTTP statuses, not Workers AI codes: 5xx and
+  // sync-wait timeouts are transient; balance/quota exhaustion is not.
+  if (/wiro/i.test(details)) {
+    if (/balance|quota|insufficient|credit/i.test(details)) return { transient: false, category: "quota", code };
+    if (/timeout|timed out|outlasted|temporar|unavailable|overload|bad gateway|try again|\(5\d\d\)/.test(details)) {
+      return { transient: true, category: /timeout|timed out|outlasted/i.test(details) ? "timeout" : "upstream", code };
+    }
   }
   return { transient: false, category: "unknown", code };
 }
@@ -772,7 +803,7 @@ export type AudioPrompt = { text: string; pauseAfter: number };
 // segment's pause is the strongest boundary it ends at — sentence (0.2s),
 // then colon/semicolon (0.35s), then paragraph (0.65s) — so a sentence just
 // before a colon keeps the colon pause, not the sentence one.
-export function buildAudioPrompts(preparedTitle: string, preparedBody: string, chunkMax: number): AudioPrompt[] {
+export function buildAudioPrompts(preparedTitle: string, preparedBody: string, chunkMax: number, packSentences = false): AudioPrompt[] {
   const prompts: AudioPrompt[] = [{ text: preparedTitle, pauseAfter: TTS_TITLE_PAUSE_SECONDS }];
   const structuralParts = preparedBody.split(TTS_HARD_PAUSE);
   for (let partIndex = 0; partIndex < structuralParts.length; partIndex++) {
@@ -794,7 +825,30 @@ export function buildAudioPrompts(preparedTitle: string, preparedBody: string, c
       }
     }
   }
-  return prompts;
+  if (!packSentences) return prompts;
+  // Packed mode (MiMo): group consecutive sentence prompts into one
+  // synthesis prompt so the model carries prosody across sentences itself.
+  // Colon/semicolon and structural boundaries still flush with their pause;
+  // a size flush keeps the last included prompt's pause. The title prompt
+  // always stays separate, as in unpacked mode.
+  const packed: AudioPrompt[] = [prompts[0]];
+  let group: AudioPrompt[] = [];
+  let groupLength = 0;
+  const flush = (pauseAfter: number) => {
+    if (!group.length) return;
+    packed.push({ text: group.map((prompt) => prompt.text).join(" "), pauseAfter });
+    group = [];
+    groupLength = 0;
+  };
+  for (const prompt of prompts.slice(1)) {
+    const prospective = groupLength + (group.length ? 1 : 0) + prompt.text.length;
+    if (group.length && prospective > chunkMax) flush(group[group.length - 1].pauseAfter);
+    group.push(prompt);
+    groupLength += (group.length > 1 ? 1 : 0) + prompt.text.length;
+    if (prompt.pauseAfter >= TTS_PUNCTUATION_PAUSE_SECONDS) flush(prompt.pauseAfter);
+  }
+  if (group.length) flush(group[group.length - 1].pauseAfter);
+  return packed;
 }
 
 export function narrationChunks(text: string, maxLength = TTS_CHUNK_MAX): string[] {

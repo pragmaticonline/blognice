@@ -30,6 +30,12 @@ GOOGLE_CLIENT_SECRET = "your-google-client-secret"
 TURNSTILE_SITE_KEY = "your-turnstile-site-key"
 TURNSTILE_SECRET_KEY = "your-turnstile-secret-key"
 
+# Wiro (MiMo TTS staff-test pilot). Create a project at wiro.ai. Production
+# sets these as secrets on the staff Worker with `wrangler secret put`.
+# WIRO_API_SECRET is only needed for signature-auth projects.
+WIRO_API_KEY = "your-wiro-api-key"
+WIRO_API_SECRET = "your-wiro-api-secret"
+
 # X Conversion API (server-side purchase events). Generate in X Ads Manager
 # (Events Manager → Conversions API → Generate access token) and set with
 # `wrangler secret put X_PIXEL_TOKEN`. Without it the web pixel still fires.

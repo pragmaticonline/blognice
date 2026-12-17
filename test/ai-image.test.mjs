@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import test from "node:test";
 import {
   AI_BRIEF_MODEL,
@@ -10,6 +11,8 @@ import {
   buildSourceContext,
   rewriteRealWorldFigures,
   sanitizeTextRequests,
+  scrubTextLayoutRequests,
+  buildGrokImagePrompt,
 } from "../src/ai-image.ts";
 
 test("post source context prioritizes the title and stays bounded", () => {
@@ -161,4 +164,172 @@ test("final image prompt never forwards requested copy", () => {
   const prompt = buildImagePrompt('a street vendor with a sign reading "SALE" beside fruit', "editorial-photo");
   assert.doesNotMatch(prompt, /SALE/);
   assert.match(prompt, /rendered completely blank/);
+});
+
+test("text layout requests are scrubbed from the brief while the ban survives", () => {
+  const scrubbed = scrubTextLayoutRequests("an editorial image with a title card and headline block over a hearing room");
+  assert.doesNotMatch(scrubbed, /title card|headline block/i);
+  assert.match(scrubbed, /blank visual surface/);
+  assert.equal(scrubTextLayoutRequests("a man reading a newspaper on a train"), "a man reading a newspaper on a train");
+  const prompt = buildImagePrompt("a hearing room scene with a title card reading the story", "editorial-photo");
+  assert.match(prompt, /No text panels, title cards/);
+  const subject = prompt.split("Subject and action:")[1].split("\n")[0];
+  assert.doesNotMatch(subject, /title card/i);
+  assert.match(subject, /blank visual surface/);
+});
+
+test("Grok image prompts lead with the style in natural language", () => {
+  const watercolor = buildGrokImagePrompt("a hearing room with officials behind a desk", "watercolor");
+  assert.match(watercolor, /^A contemporary watercolor editorial illustration/);
+  assert.match(watercolor, /depicting a hearing room/);
+  assert.match(watercolor, /No readable text, lettering, signs/);
+  assert.doesNotMatch(watercolor, /TEXT BAN — ABSOLUTE/);
+  const crayon = buildGrokImagePrompt("a hearing room with officials behind a desk", "child-crayon");
+  assert.match(crayon, /^A joyful childlike drawing made with wax crayons/);
+  const photo = buildGrokImagePrompt("a red bicycle in a park", "editorial-photo");
+  assert.match(photo, /^A natural-light editorial photograph/);
+  assert.doesNotMatch(photo, /^A a /);
+  const meme = buildGrokImagePrompt("a congress hearing with officials arguing over a bill", "pepe-wojak");
+  assert.match(meme, /^A Pepe and Wojak internet meme illustration/);
+  assert.match(meme, /green anthropomorphic frog/);
+  assert.match(meme, /bald cartoon man with dotted eyes/);
+});
+
+test("image generation prefers Wiro Grok Imagine and falls back to Flux", async () => {
+  // index.ts pulls in .html/.svg assets; register handlers like tts.test.mjs.
+  const require = createRequire(import.meta.url);
+  for (const extension of [".html", ".svg"]) {
+    if (!require.extensions[extension]) {
+      require.extensions[extension] = (module, filename) => {
+        module.exports = readFileSync(filename, "utf8");
+      };
+    }
+  }
+  const { generateImageAsset } = await import("../src/index.ts");
+  const { GROK_IMAGINE_MODEL_SLUG } = await import("../src/wiro.ts");
+  assert.equal(GROK_IMAGINE_MODEL_SLUG, "xai/grok-imagine-image-v2");
+  const jpgBytes = new Uint8Array([255, 216, 255, 224, 9, 9, 9]);
+  const originalFetch = globalThis.fetch;
+  const makeEnv = ({ wiro, withKey }) => {
+    const stored = [];
+    const aiCalls = [];
+    const env = {
+      AI: {
+        run: async (model) => {
+          aiCalls.push(model);
+          if (model === AI_BRIEF_MODEL) return { response: "a red bicycle in a park" };
+          if (model === AI_IMAGE_MODEL) return { image: btoa(String.fromCharCode(...jpgBytes)) };
+          throw new Error("unexpected model " + model);
+        },
+      },
+      MEDIA: { put: async (key, bytes, opts) => { stored.push({ key, bytes, opts }); } },
+    };
+    if (withKey) Object.assign(env, { WIRO_API_KEY: "test-key", WIRO_API_SECRET: "test-secret" });
+    return { env, stored, aiCalls, wiroCalls: [] };
+  };
+  const stubFetch = (state, wiroOk) => async (url, init = {}) => {
+    const target = String(url);
+    if (target === "https://cdn.example/grok.jpg") return new Response(jpgBytes, { status: 200 });
+    if (target === "https://api.wiro.ai/v1/Run/xai/grok-imagine-image-v2") {
+      state.wiroCalls.push(JSON.parse(String(init.body || "{}")));
+      if (!wiroOk) return new Response(JSON.stringify({ result: false, errors: [{ message: "Wiro request failed (503)." }] }), { status: 503 });
+      return new Response(JSON.stringify({ result: true, taskid: "8541230", errors: [] }), { status: 200 });
+    }
+    if (target === "https://api.wiro.ai/v1/Task/Detail") {
+      return new Response(JSON.stringify({
+        result: true, errors: [],
+        tasklist: [{ status: "task_postprocess_end", pexit: "0", totalcost: "0.02", outputs: [{ url: "https://cdn.example/grok.jpg", contenttype: "image/jpeg" }] }],
+      }), { status: 200 });
+    }
+    throw new Error("unexpected " + target);
+  };
+  try {
+    // Wiro available: JPEG stored, Flux image model never called.
+    let state = makeEnv({ withKey: true });
+    globalThis.fetch = stubFetch(state, true);
+    let result = await generateImageAsset(state.env, { id: 7 }, "source", "editorial-photo");
+    assert.equal(state.stored.length, 1);
+    assert.match(state.stored[0].key, /-ai\.jpg$/);
+    assert.equal(state.stored[0].opts.httpMetadata.contentType, "image/jpeg");
+    assert.equal(state.stored[0].opts.customMetadata.generatedBy, GROK_IMAGINE_MODEL_SLUG);
+    assert.deepEqual([...state.stored[0].bytes], [...jpgBytes]);
+    assert.deepEqual(state.aiCalls, [AI_BRIEF_MODEL]);
+    assert.equal(state.wiroCalls[0].resolution, "1k");
+    assert.equal(state.wiroCalls[0].quality, "low");
+    assert.equal(state.wiroCalls[0].aspectRatio, "16:9");
+    assert.equal(state.wiroCalls[0].samples, 1);
+    assert.match(state.wiroCalls[0].prompt, /red bicycle/);
+    assert.match(state.wiroCalls[0].prompt, /^A natural-light editorial photograph/);
+    assert.doesNotMatch(state.wiroCalls[0].prompt, /TEXT BAN/);
+    assert.match(result.markdown, /-ai\.jpg/);
+    // Wiro fails: Flux fallback stores JPEG as before.
+    state = makeEnv({ withKey: true });
+    globalThis.fetch = stubFetch(state, false);
+    result = await generateImageAsset(state.env, { id: 7 }, "source", "editorial-photo");
+    assert.match(state.stored[0].key, /-ai\.jpg$/);
+    assert.equal(state.stored[0].opts.customMetadata.generatedBy, AI_IMAGE_MODEL);
+    assert.deepEqual(state.aiCalls, [AI_BRIEF_MODEL, AI_IMAGE_MODEL]);
+    // No Wiro key: Flux path only, Wiro never called.
+    state = makeEnv({ withKey: false });
+    globalThis.fetch = async (url) => { throw new Error("unexpected fetch " + String(url)); };
+    result = await generateImageAsset(state.env, { id: 7 }, "source", "editorial-photo");
+    assert.equal(state.stored[0].opts.customMetadata.generatedBy, AI_IMAGE_MODEL);
+    assert.deepEqual(state.aiCalls, [AI_BRIEF_MODEL, AI_IMAGE_MODEL]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Wiro policy flags retry once with the safe prompt before any Flux fallback", async () => {
+  const require = createRequire(import.meta.url);
+  for (const extension of [".html", ".svg"]) {
+    if (!require.extensions[extension]) {
+      require.extensions[extension] = (module, filename) => {
+        module.exports = readFileSync(filename, "utf8");
+      };
+    }
+  }
+  const { generateImageAsset } = await import("../src/index.ts");
+  const jpgBytes = new Uint8Array([255, 216, 255, 224, 7]);
+  const originalFetch = globalThis.fetch;
+  const wiroCalls = [];
+  const stored = [];
+  globalThis.fetch = async (url, init = {}) => {
+    const target = String(url);
+    if (target === "https://cdn.example/retry.jpg") return new Response(jpgBytes, { status: 200 });
+    if (target === "https://api.wiro.ai/v1/Run/xai/grok-imagine-image-v2") {
+      wiroCalls.push(JSON.parse(String(init.body || "{}")));
+      if (wiroCalls.length === 1) return new Response(JSON.stringify({ result: true, errors: [{ code: 3030, message: "content flagged by policy" }] }), { status: 200 });
+      return new Response(JSON.stringify({ result: true, taskid: "5", errors: [] }), { status: 200 });
+    }
+    if (target === "https://api.wiro.ai/v1/Task/Detail") return new Response(JSON.stringify({ result: true, errors: [], tasklist: [{ status: "task_postprocess_end", pexit: "0", totalcost: "0.04", outputs: [{ url: "https://cdn.example/retry.jpg", contenttype: "image/jpeg" }] }] }), { status: 200 });
+    throw new Error("unexpected " + target);
+  };
+  try {
+    const env = {
+      AI: {
+        run: async (model) => {
+          if (model === AI_BRIEF_MODEL) return { response: "a violence-filled clash at a hearing" };
+          throw new Error("Flux must not run when the Wiro retry succeeds: " + model);
+        },
+      },
+      MEDIA: { put: async (key, bytes, opts) => { stored.push({ key, bytes, opts }); } },
+      WIRO_API_KEY: "test-key", WIRO_API_SECRET: "test-secret",
+    };
+    await generateImageAsset(env, { id: 7 }, "source", "editorial-photo");
+    assert.equal(wiroCalls.length, 2);
+    assert.match(wiroCalls[0].prompt, /violence filled/);
+    assert.match(wiroCalls[1].prompt, /incident/);
+    assert.doesNotMatch(wiroCalls[1].prompt, /violence/);
+    assert.equal(stored.length, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("pepe-wojak style is wired through the admin dialog and style validation", () => {
+  const admin = readFileSync(new URL("../src/admin.ts", import.meta.url), "utf8");
+  assert.match(admin, /<option value="pepe-wojak">Pepe and Wojak meme<\/option>/);
+  const index = readFileSync(new URL("../src/index.ts", import.meta.url), "utf8");
+  assert.match(index, /"pepe-wojak"/);
 });

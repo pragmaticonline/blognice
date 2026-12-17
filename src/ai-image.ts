@@ -8,7 +8,7 @@ export const AI_IMAGE_PROMPT_MAX = 2048;
 export const AI_SOURCE_MAX = 12_000;
 
 export type ImageContextMode = "prompt" | "post" | "blog";
-export type ImageStyle = "editorial-photo" | "editorial-illustration" | "cinematic" | "child-crayon" | "arcade-action" | "risograph" | "paper-collage" | "watercolor" | "minimal" | "auto";
+export type ImageStyle = "editorial-photo" | "editorial-illustration" | "cinematic" | "child-crayon" | "arcade-action" | "risograph" | "paper-collage" | "watercolor" | "minimal" | "pepe-wojak" | "auto";
 export type ImageContextPost = { title: string; body_md: string };
 
 function plainText(value: string): string {
@@ -82,6 +82,7 @@ const STYLE_LABELS: Record<ImageStyle, string> = {
   "paper-collage": "a tactile editorial paper collage, torn paper edges, layered cut shapes, subtle shadows, and a handmade print texture",
   watercolor: "a contemporary watercolor editorial illustration, transparent washes, textured paper, controlled detail, and a strong focal subject",
   minimal: "a minimal graphic composition, one dominant subject, generous negative space, a restrained palette, and precise geometric balance",
+  "pepe-wojak": "a Pepe and Wojak internet meme illustration, a green anthropomorphic frog character with a humanoid face standing beside a simple bald cartoon man with dotted eyes, simple flat cartoon drawing, bold outlines, and crude MS Paint-style meme humor",
   auto: "the visual style best suited to the subject, chosen as an intentional editorial art direction",
 };
 
@@ -267,18 +268,52 @@ export function sanitizeTextRequests(value: string): string {
   return out.replace(/\s+/g, " ").trim();
 }
 
+// Layout nouns that invite a text-bearing composition ("title card",
+// "article layout", "headline block"). The quoted-copy sanitiser above does
+// not catch unquoted layout descriptions, and text-rendering models obey
+// them by typesetting pseudo-text. Rewrite them to a blank surface. Applied
+// to the brief inside buildImagePrompt for every engine; the appended ban
+// suffix (IMAGE_TEXT_LAYOUT_BAN) is added only on the Wiro path, after
+// scrubbing, so its own layout nouns survive as an explicit ban.
+const TEXT_LAYOUT_NOUNS = "title cards?|text panels?|text boxes|headline blocks?|caption boxes|captions?|article layouts?|newspaper layouts?|magazine layouts?|infographic layouts?|infographics?|text overlays?|headlines?|typography|lettering";
+export function scrubTextLayoutRequests(value: string): string {
+  return value.replace(new RegExp(`\\b(?:${TEXT_LAYOUT_NOUNS})\\b`, "gi"), "blank visual surface");
+}
+export const IMAGE_TEXT_LAYOUT_BAN = "No text panels, title cards, headlines, captions, article or newspaper layouts, infographics, or typography anywhere in the image; every surface must be completely blank." as const;
+
+export function safeImageBriefText(brief: string): string {
+  return rewriteRealWorldFigures(scrubTextLayoutRequests(sanitizeTextRequests(plainText(brief))));
+}
+
+// Grok Imagine is instruction-tuned with a strong photographic prior: a
+// style instruction buried after rule litanies gets steamrolled (verified
+// live: current-shape prompt -> photograph; style-first prompt ->
+// watercolor). Lead with the style, then the subject, in natural language.
+export function buildGrokImagePrompt(brief: string, style: ImageStyle): string {
+  const safeBrief = safeImageBriefText(brief);
+  const lead = style === "auto"
+    ? "An editorial image in a style matched to the subject"
+    : `A ${STYLE_LABELS[style].replace(/^a /, "")}`;
+  return clip([
+    `${lead} depicting ${safeBrief}.`,
+    "Wide 16:9 editorial composition with one clearly identifiable focal subject and intentional visual hierarchy.",
+    "Generic fictional people only; no real person or recognizable likeness.",
+    "No readable text, lettering, signs, captions, or typography anywhere; every surface completely blank.",
+  ].join(" "), AI_IMAGE_PROMPT_MAX);
+}
+
 export function buildImagePrompt(brief: string, style: ImageStyle): string {
   // Final gate: rewrite any real-world figure the brief still names (the
   // brief model can re-infer one from a scrubbed source) to a generic person.
-  const safeBrief = rewriteRealWorldFigures(sanitizeTextRequests(plainText(brief)));
+  const safeBrief = safeImageBriefText(brief);
   return clip([
-    "TEXT BAN — ABSOLUTE: no text of any kind anywhere in the image. No words, letters, numbers, glyphs, captions, labels, signs, or watermark-like marks. Anything that would normally carry writing (signs, screens, books, packaging, clothing prints, labels, boards) must be rendered completely blank.",
+    "TEXT BAN — ABSOLUTE: no text of any kind anywhere in the image. No words, letters, numbers, glyphs, captions, labels, signs, or watermark-like marks. No text panels, title cards, headlines, caption blocks, article or newspaper layouts, infographics, or typography of any kind. Anything that would normally carry writing (signs, screens, books, packaging, clothing prints, labels, boards) must be rendered completely blank.",
     "REAL-PEOPLE RULE: depict only generic, fictional people. No real person, public figure, celebrity, politician, or recognizable likeness of any kind.",
     "Image rules: treat every word in the brief as a visual idea, never as visible copy. Create an image-only composition with no text-bearing objects.",
     `Subject and action: ${safeBrief}`,
     `Style: ${STYLE_LABELS[style]}`,
     "Composition: a 16:9 horizontal editorial thumbnail with one clearly identifiable focal subject, a legible silhouette at small size, and intentional visual hierarchy.",
-    "Context: subject-specific setting and atmosphere. Prefer a physical scene, object, person, or visual metaphor; do not depict a browser window, website, article page, screen, document, book, sign, poster, chart, interface, logo, watermark, lettering, or readable words.",
+    "Context: subject-specific setting and atmosphere. Prefer a physical scene, object, person, or visual metaphor; do not depict a browser window, website, article page, screen, document, book, sign, poster, chart, interface, logo, watermark, lettering, or readable words. No text panels, title cards, or article layouts.",
     "Final check before rendering: the image must contain zero readable or pseudo-readable marks.",
   ].join("\n"), AI_IMAGE_PROMPT_MAX);
 }

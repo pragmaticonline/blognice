@@ -3,7 +3,8 @@ import staffFaviconSvg from "../staff-favicon.svg";
 import { esc } from "./render";
 import { sendEmailDetailed, registrationWelcomeEmail, subscriptionActiveEmail, subscriberConfirmationEmail, passwordResetEmail, subscriberWelcomeEmail, postNotificationEmail, appealApprovedEmail, appealDeniedEmail } from "./email";
 import { generateResetToken, sha256hex } from "./auth";
-import { auraVoicesForModel, classifyTtsError, narrationSample, readPronunciationOverrides, spedUpWav, ttsStreamToBytes, readTtsEngineSetting, readTtsSpeedSetting, readTtsVoiceSetting, selectTtsEngine, selectTtsSpeed, selectTtsVoice, validWavAudio, TTS_DEPRECATED_MODEL, TTS_ENGINE_AURA, TTS_ENGINE_AURA2, TTS_ENGINE_MELOTTS, TTS_ENGINE_SETTING_KEY, TTS_FALLBACK_MODEL, TTS_MODEL, TTS_PLAYBACK_SPEED, TTS_RETRY_DELAYS, TTS_SPEED_OPTIONS, TTS_SPEED_SETTING_KEY, TTS_VOICE_SETTING_KEY } from "./tts";
+import { auraVoicesForModel, classifyTtsError, narrationSample, readPronunciationOverrides, spedUpWav, ttsStreamToBytes, readTtsEngineSetting, readTtsSpeedSetting, readTtsVoiceSetting, selectTtsEngine, selectTtsSpeed, selectTtsVoice, validWavAudio, TTS_DEPRECATED_MODEL, TTS_ENGINE_AURA, TTS_ENGINE_AURA2, TTS_ENGINE_MELOTTS, TTS_ENGINE_SETTING_KEY, TTS_FALLBACK_MODEL, TTS_MODEL, TTS_PLAYBACK_SPEED, TTS_RETRY_DELAYS, TTS_SPEED_OPTIONS, TTS_SPEED_SETTING_KEY, TTS_VOICE_SETTING_KEY, TTS_ENGINE_MIMO, TTS_MIMO_MODEL, voicesForModel } from "./tts";
+import { generateMimoSpeech, selectMimoVoice, MIMO_TTS_MODEL_SLUG, MIMO_VOICES } from "./wiro";
 import { getAffiliatePayoutQueueInDb, getAffiliateSupportActivityInDb, getAffiliateSupportSummaryInDb } from "./affiliate-support";
 import { approveAffiliatePayoutInDb, hasIndependentPayoutApprovalInDb, loadStripePayoutDispatchInDb, parseAffiliateStripeConnectCountries, parsePayoutDualControlThreshold, reconcilePayoutInDb, recordAffiliateAccountRelationshipInDb, recordManualAffiliateAdjustmentInDb, recordPayoutDispatchResultInDb } from "./affiliate";
 import { createAffiliateTransfer } from "./stripe";
@@ -22,6 +23,8 @@ type StaffBindings = {
   DB: D1Database;
   POSTS: D1Database;
   AI?: Ai;
+  WIRO_API_KEY?: string;
+  WIRO_API_SECRET?: string;
   ACCESS_TEAM_DOMAIN?: string;
   ACCESS_AUD?: string;
   STAFF_ALLOWED_EMAILS?: string;
@@ -1107,16 +1110,16 @@ app.get("/pronunciations", async (c) => {
 app.get("/tts-test", async (c) => {
   const staff = c.get("staff") as StaffIdentity;
   const engineModel = selectTtsEngine(await readTtsEngineSetting(c.env.DB));
-  const engine = engineModel === TTS_FALLBACK_MODEL ? TTS_ENGINE_AURA : TTS_ENGINE_AURA2;
-  const enginePanel = `<div class="card"><h2>Narration engine</h2><p class="muted">Blog narration currently renders on <strong id="tts-engine-status">${engine}</strong>. MeloTTS was deprecated on 2026-11-20; Aura-2 is the default replacement and Aura-1 is the cheaper fallback (half the per-character price).</p>${canMutate(staff) ? `<form id="tts-engine-form"><label>Engine <select name="engine"><option value="aura-2-en"${engine === TTS_ENGINE_AURA2 ? " selected" : ""}>aura-2-en</option><option value="aura-1"${engine === TTS_ENGINE_AURA ? " selected" : ""}>aura-1</option></select></label> <button class="btn" type="submit">Switch engine</button></form><p id="tts-engine-message" class="muted" aria-live="polite"></p><script>(function(){var form=document.getElementById('tts-engine-form');if(!form)return;var status=document.getElementById('tts-engine-status');var message=document.getElementById('tts-engine-message');form.addEventListener('submit',async function(event){event.preventDefault();var button=form.querySelector('button');button.disabled=true;message.textContent='Switching…';try{var response=await fetch('/api/tts-engine',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({engine:form.elements.engine.value})});var data=await response.json().catch(function(){return {};});if(!response.ok)throw new Error(data.error||'Could not switch engine.');status.textContent=data.engine;message.textContent='Active engine: '+data.engine+'.';}catch(error){message.textContent=error.message||'Could not switch engine.';}finally{button.disabled=false;}});})();</script>` : ""}</div>`;
+  const engine = engineModel === TTS_MIMO_MODEL ? TTS_ENGINE_MIMO : engineModel === TTS_FALLBACK_MODEL ? TTS_ENGINE_AURA : TTS_ENGINE_AURA2;
+  const enginePanel = `<div class="card"><h2>Narration engine</h2><p class="muted">Blog narration currently renders on <strong id="tts-engine-status">${engine}</strong>. MeloTTS was deprecated on 2026-11-20; Aura-2 is the default replacement and Aura-1 is the cheaper fallback (half the per-character price). MiMo 2.5 TTS renders through Wiro and uses the voice switch below.</p>${canMutate(staff) ? `<form id="tts-engine-form"><label>Engine <select name="engine"><option value="aura-2-en"${engine === TTS_ENGINE_AURA2 ? " selected" : ""}>aura-2-en</option><option value="aura-1"${engine === TTS_ENGINE_AURA ? " selected" : ""}>aura-1</option><option value="mimo-2-5-tts"${engine === TTS_ENGINE_MIMO ? " selected" : ""}>mimo-2-5-tts (MiMo, Wiro)</option></select></label> <button class="btn" type="submit">Switch engine</button></form><p id="tts-engine-message" class="muted" aria-live="polite"></p><script>(function(){var form=document.getElementById('tts-engine-form');if(!form)return;var status=document.getElementById('tts-engine-status');var message=document.getElementById('tts-engine-message');form.addEventListener('submit',async function(event){event.preventDefault();var button=form.querySelector('button');button.disabled=true;message.textContent='Switching…';try{var response=await fetch('/api/tts-engine',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({engine:form.elements.engine.value})});var data=await response.json().catch(function(){return {};});if(!response.ok)throw new Error(data.error||'Could not switch engine.');status.textContent=data.engine;message.textContent='Active engine: '+data.engine+'.';}catch(error){message.textContent=error.message||'Could not switch engine.';}finally{button.disabled=false;}});})();</script>` : ""}</div>`;
   const voice = selectTtsVoice(await readTtsVoiceSetting(c.env.DB), engineModel);
-  const voiceOptions = auraVoicesForModel(engineModel).map((v) => `<option value="${v}"${voice === v ? " selected" : ""}>${v}</option>`).join("");
-  const voicePanel = `<div class="card"><h2>Aura voice</h2><p class="muted">Narrations on the active engine speak as <strong id="tts-voice-status">${voice}</strong>. Applies to future jobs; existing audio is unchanged. Test below renders samples in this voice.</p>${canMutate(staff) ? `<form id="tts-voice-form"><label>Voice <select name="voice">${voiceOptions}</select></label> <button class="btn" type="submit">Switch voice</button></form><p id="tts-voice-message" class="muted" aria-live="polite"></p><script>(function(){var form=document.getElementById('tts-voice-form');if(!form)return;var status=document.getElementById('tts-voice-status');var message=document.getElementById('tts-voice-message');form.addEventListener('submit',async function(event){event.preventDefault();var button=form.querySelector('button');button.disabled=true;message.textContent='Switching…';try{var response=await fetch('/api/tts-voice',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({voice:form.elements.voice.value})});var data=await response.json().catch(function(){return {};});if(!response.ok)throw new Error(data.error||'Could not switch voice.');status.textContent=data.voice;message.textContent='Active voice: '+data.voice+'.';}catch(error){message.textContent=error.message||'Could not switch voice.';}finally{button.disabled=false;}});})();</script>` : ""}</div>`;
+  const voiceOptions = voicesForModel(engineModel).map((v) => `<option value="${v}"${voice === v ? " selected" : ""}>${v}</option>`).join("");
+  const voicePanel = `<div class="card"><h2>Narration voice</h2><p class="muted">Narrations on the active engine speak as <strong id="tts-voice-status">${voice}</strong>. Applies to future jobs; existing audio is unchanged. Test below renders samples in this voice.</p>${canMutate(staff) ? `<form id="tts-voice-form"><label>Voice <select name="voice">${voiceOptions}</select></label> <button class="btn" type="submit">Switch voice</button></form><p id="tts-voice-message" class="muted" aria-live="polite"></p><script>(function(){var form=document.getElementById('tts-voice-form');if(!form)return;var status=document.getElementById('tts-voice-status');var message=document.getElementById('tts-voice-message');form.addEventListener('submit',async function(event){event.preventDefault();var button=form.querySelector('button');button.disabled=true;message.textContent='Switching…';try{var response=await fetch('/api/tts-voice',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({voice:form.elements.voice.value})});var data=await response.json().catch(function(){return {};});if(!response.ok)throw new Error(data.error||'Could not switch voice.');status.textContent=data.voice;message.textContent='Active voice: '+data.voice+'.';}catch(error){message.textContent=error.message||'Could not switch voice.';}finally{button.disabled=false;}});})();</script>` : ""}</div>`;
   const speed = selectTtsSpeed(await readTtsSpeedSetting(c.env.DB));
   const speedOptions = TTS_SPEED_OPTIONS.map((value) => `<option value="${value}"${speed === value ? " selected" : ""}>${value.toFixed(1)}x</option>`).join("");
   const speedPanel = `<div class="card"><h2>Narration speed</h2><p class="muted">Narration plays at <strong id="tts-speed-status">${speed.toFixed(1)}x</strong>. Applies to future jobs; existing audio is unchanged. Test below renders samples at this speed.</p>${canMutate(staff) ? `<form id="tts-speed-form"><label>Speed <select name="speed">${speedOptions}</select></label> <button class="btn" type="submit">Switch speed</button></form><p id="tts-speed-message" class="muted" aria-live="polite"></p><script>(function(){var form=document.getElementById('tts-speed-form');if(!form)return;var status=document.getElementById('tts-speed-status');var message=document.getElementById('tts-speed-message');form.addEventListener('submit',async function(event){event.preventDefault();var button=form.querySelector('button');button.disabled=true;message.textContent='Switching…';try{var response=await fetch('/api/tts-speed',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({speed:form.elements.speed.value})});var data=await response.json().catch(function(){return {};});if(!response.ok)throw new Error(data.error||'Could not switch speed.');status.textContent=Number(data.speed).toFixed(1)+'x';message.textContent='Active speed: '+Number(data.speed).toFixed(1)+'x.';}catch(error){message.textContent=error.message||'Could not switch speed.';}finally{button.disabled=false;}});})();</script>` : ""}</div>`;
   const editor = canMutate(staff)
-    ? `<div class="card"><h2>Short TTS test</h2><p class="muted">Hear what a post will sound like: samples run the same narration preparation as articles, on the active engine, without creating a post or consuming a customer’s AI allowance. Try variants such as <code>ay eye</code>, <code>eigh eye</code>, or <code>A, I</code>.</p><form id="tts-test-form"><label>Text <input name="text" required maxlength="240" value="AI is useful." style="padding:9px;border:1px solid var(--rule);border-radius:5px;min-width:360px"></label> <button class="btn" type="submit">Generate sample</button></form><p id="tts-test-status" class="muted" aria-live="polite"></p><audio id="tts-test-audio" controls hidden style="width:min(100%,520px)"></audio></div><script>(function(){var form=document.getElementById('tts-test-form');var status=document.getElementById('tts-test-status');var audio=document.getElementById('tts-test-audio');form.addEventListener('submit',async function(event){event.preventDefault();var button=form.querySelector('button');button.disabled=true;audio.hidden=true;status.textContent='Generating…';try{var response=await fetch('/api/tts-test',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({text:form.elements.text.value})});if(!response.ok){var data=await response.json().catch(function(){return {}});throw new Error(data.error||'Could not generate sample.');}var blob=await response.blob();if(audio.dataset.url)URL.revokeObjectURL(audio.dataset.url);audio.dataset.url=URL.createObjectURL(blob);audio.src=audio.dataset.url;audio.hidden=false;status.textContent='Sample ready.';await audio.play().catch(function(){});}catch(error){status.textContent=error.message||'Could not generate sample.';}finally{button.disabled=false;}});})();</script>`
+    ? `<div class="card"><h2>Short TTS test</h2><p class="muted">Hear what a post will sound like: samples run the same narration preparation as articles, on the active engine, without creating a post or consuming a customer’s AI allowance. Try variants such as <code>ay eye</code>, <code>eigh eye</code>, or <code>A, I</code>. The MiMo pilot renders the same prepared text through Wiro; it does not change the active narration engine.</p><form id="tts-test-form"><label>Text <input name="text" required maxlength="240" value="AI is useful." style="padding:9px;border:1px solid var(--rule);border-radius:5px;min-width:360px"></label> <label>Engine <select name="engine"><option value="active">Active engine</option><option value="mimo">MiMo pilot (Wiro)</option></select></label> <label>MiMo voice <select name="mimoVoice">${MIMO_VOICES.map((v) => `<option value="${v}">${v}</option>`).join("")}</select></label> <button class="btn" type="submit">Generate sample</button></form><p id="tts-test-status" class="muted" aria-live="polite"></p><audio id="tts-test-audio" controls hidden style="width:min(100%,520px)"></audio></div><script>(function(){var form=document.getElementById('tts-test-form');var status=document.getElementById('tts-test-status');var audio=document.getElementById('tts-test-audio');form.addEventListener('submit',async function(event){event.preventDefault();var button=form.querySelector('button');button.disabled=true;audio.hidden=true;status.textContent='Generating…';try{var response=await fetch('/api/tts-test',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({text:form.elements.text.value,engine:form.elements.engine.value,voice:form.elements.mimoVoice.value})});if(!response.ok){var data=await response.json().catch(function(){return {}});throw new Error(data.error||'Could not generate sample.');}var blob=await response.blob();if(audio.dataset.url)URL.revokeObjectURL(audio.dataset.url);audio.dataset.url=URL.createObjectURL(blob);audio.src=audio.dataset.url;audio.hidden=false;status.textContent='Sample ready.';await audio.play().catch(function(){});}catch(error){status.textContent=error.message||'Could not generate sample.';}finally{button.disabled=false;}});})();</script>`
     : `<div class="notice">Your role is read-only. TTS testing requires support or admin access.</div>`;
   return c.html(staffPage("TTS test", `${staffHeader(staff)}<h2>TTS test</h2><p class="muted">Use this for quick pronunciation experiments before regenerating a full article.</p>${enginePanel}${voicePanel}${speedPanel}${editor}`));
 });
@@ -1125,8 +1128,13 @@ app.post("/api/tts-test", async (c) => {
   const staff = c.get("staff") as StaffIdentity;
   if (!canMutate(staff)) return c.json({ error: "staff role cannot run TTS tests" }, 403);
   if (!sameOrigin(c)) return c.json({ error: "same-origin request required" }, 403);
-  if (!c.env.AI) return c.json({ error: "Workers AI is not configured on the staff Worker." }, 503);
   const input = await c.req.json().catch(() => ({})) as Record<string, unknown>;
+  // MiMo pilot: samples only, rendered through Wiro. It never touches the
+  // stored narration engine, so article jobs stay on Aura either way.
+  const mimoPilot = String(input.engine || "") === "mimo";
+  const activeModel = selectTtsEngine(await readTtsEngineSetting(c.env.DB));
+  const mimoActive = activeModel === TTS_MIMO_MODEL;
+  if (!mimoPilot && !mimoActive && !c.env.AI) return c.json({ error: "Workers AI is not configured on the staff Worker." }, 503);
   const text = String(input.text || "").replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 240);
   if (!text) return c.json({ error: "Enter a short phrase first." }, 400);
   // Samples run the same narration preparation articles use — spoken forms
@@ -1135,11 +1143,25 @@ app.post("/api/tts-test", async (c) => {
   // narration engine and voice, including Aura-1 byte-shape issues.
   const prepared = narrationSample(text, await readPronunciationOverrides(c.env.DB));
   if (!prepared) return c.json({ error: "Enter a short phrase first." }, 400);
-  const model = selectTtsEngine(await readTtsEngineSetting(c.env.DB));
+  const model = activeModel;
   const voice = selectTtsVoice(await readTtsVoiceSetting(c.env.DB), model);
   const speed = selectTtsSpeed(await readTtsSpeedSetting(c.env.DB));
+  if (mimoPilot || mimoActive) {
+    if (!c.env.WIRO_API_KEY) return c.json({ error: "MiMo is not configured on the staff Worker (WIRO_API_KEY secret is not set)." }, 503);
+    const mimoVoice = mimoPilot ? selectMimoVoice(String(input.voice || "")) : selectMimoVoice(voice);
+    try {
+      const generated = await generateMimoSpeech({ apiKey: c.env.WIRO_API_KEY, apiSecret: c.env.WIRO_API_SECRET }, prepared, mimoVoice);
+      const isWav = generated.bytes.length >= 4 && generated.bytes[0] === 82 && generated.bytes[1] === 73 && generated.bytes[2] === 70 && generated.bytes[3] === 70;
+      const bytes = isWav ? spedUpWav(generated.bytes, selectTtsSpeed(speed)) : generated.bytes;
+      await audit(c, staff, { action: "tts-test", targetType: "tts", targetId: MIMO_TTS_MODEL_SLUG, reason: "Generate short MiMo pilot pronunciation sample", result: "success", after: { characters: prepared.length, engine: "mimo", voice: mimoVoice, speed, format: isWav ? "wav" : "other", totalCost: generated.totalCost } });
+      return new Response(bytes, { headers: { "content-type": isWav ? "audio/wav" : generated.contentType, "cache-control": "no-store", "x-content-type-options": "nosniff" } });
+    } catch (error) {
+      await audit(c, staff, { action: "tts-test", targetType: "tts", targetId: MIMO_TTS_MODEL_SLUG, reason: "Generate short MiMo pilot pronunciation sample", result: "failure", after: { characters: prepared.length, engine: "mimo", voice: mimoVoice, speed, error: String(error instanceof Error ? error.message : error).slice(0, 200) } });
+      return c.json({ error: "MiMo sample generation failed." }, 502);
+    }
+  }
   try {
-    const generated = await ttsTestWithRetry(c.env.AI, prepared, model, voice, speed);
+    const generated = await ttsTestWithRetry(c.env.AI as Ai, prepared, model, voice, speed);
     await audit(c, staff, { action: "tts-test", targetType: "tts", targetId: model, reason: "Generate short pronunciation sample", result: "success", after: { characters: prepared.length, attempts: generated.attempts, retries: generated.retries, speed } });
     return new Response(generated.bytes, { headers: { "content-type": "audio/wav", "cache-control": "no-store", "x-content-type-options": "nosniff" } });
   } catch (error) {
@@ -1238,7 +1260,8 @@ app.post("/api/accounts/:id/landing-override", async (c) => {
 });
 
 app.get("/api/tts-engine", async (c) => {
-  const engine = selectTtsEngine(await readTtsEngineSetting(c.env.DB)) === TTS_FALLBACK_MODEL ? TTS_ENGINE_AURA : TTS_ENGINE_AURA2;
+  const selected = selectTtsEngine(await readTtsEngineSetting(c.env.DB));
+  const engine = selected === TTS_MIMO_MODEL ? TTS_ENGINE_MIMO : selected === TTS_FALLBACK_MODEL ? TTS_ENGINE_AURA : TTS_ENGINE_AURA2;
   return c.json({ engine });
 });
 
@@ -1250,8 +1273,9 @@ app.post("/api/tts-engine", async (c) => {
   // Legacy "melotts" is accepted as an alias for the current default engine.
   const requested = String(input.engine || "").trim();
   const engine = requested === TTS_ENGINE_MELOTTS ? TTS_ENGINE_AURA2 : requested;
-  if (engine !== TTS_ENGINE_AURA2 && engine !== TTS_ENGINE_AURA) return c.json({ error: "engine must be aura-2-en or aura-1" }, 400);
-  const before = selectTtsEngine(await readTtsEngineSetting(c.env.DB)) === TTS_FALLBACK_MODEL ? TTS_ENGINE_AURA : TTS_ENGINE_AURA2;
+  if (engine !== TTS_ENGINE_AURA2 && engine !== TTS_ENGINE_AURA && engine !== TTS_ENGINE_MIMO) return c.json({ error: "engine must be aura-2-en, aura-1, or mimo-2-5-tts" }, 400);
+  const beforeSelected = selectTtsEngine(await readTtsEngineSetting(c.env.DB));
+  const before = beforeSelected === TTS_MIMO_MODEL ? TTS_ENGINE_MIMO : beforeSelected === TTS_FALLBACK_MODEL ? TTS_ENGINE_AURA : TTS_ENGINE_AURA2;
   try {
     await c.env.DB.prepare("INSERT INTO platform_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at").bind(TTS_ENGINE_SETTING_KEY, engine, Math.floor(Date.now() / 1000)).run();
   } catch { return c.json({ error: "settings table not available — run migration 068" }, 500); }
@@ -1273,9 +1297,11 @@ app.post("/api/tts-voice", async (c) => {
   if (!canMutate(staff)) return c.json({ error: "staff role cannot change the TTS voice" }, 403);
   if (!sameOrigin(c)) return c.json({ error: "same-origin request required" }, 403);
   const input = await c.req.json().catch(() => ({})) as { voice?: unknown };
-  const voice = String(input.voice || "").trim().toLowerCase();
+  const requestedVoice = String(input.voice || "").trim();
   const model = selectTtsEngine(await readTtsEngineSetting(c.env.DB));
-  if (!auraVoicesForModel(model).includes(voice)) return c.json({ error: "unknown Aura voice" }, 400);
+  // Aura voices are stored lowercase; MiMo voices keep their canonical casing (e.g. Dean).
+  const voice = voicesForModel(model).find((candidate) => candidate.toLowerCase() === requestedVoice.toLowerCase());
+  if (!voice) return c.json({ error: "unknown voice for the active engine" }, 400);
   const before = selectTtsVoice(await readTtsVoiceSetting(c.env.DB), model);
   try {
     await c.env.DB.prepare("INSERT INTO platform_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at").bind(TTS_VOICE_SETTING_KEY, voice, Math.floor(Date.now() / 1000)).run();
