@@ -24,6 +24,53 @@ export async function hashToken(token: string): Promise<string> {
   return sha256hex(token);
 }
 
+const OAUTH_SCOPES_SUPPORTED = ["openid", "email", "profile", "blog:read", "blog:write"];
+
+// report001: codes may only ever be delivered to a known MCP connector
+// callback. Registration (DCR) is unauthenticated, so trust cannot come from
+// whatever a client registers — it comes from this curated set. ChatGPT uses
+// the stable callback when RFC 9207 iss is returned (advertised below) and
+// the per-connection shape otherwise; Claude's callback is fixed. Gemini
+// (Google Connected Apps, developers.google.com/connected-apps/mcp/oauth)
+// uses a per-user bound suffix under /r/ or /a/ on its three redirect hosts.
+const EXACT_REDIRECT_CLIENTS = new Map<string, string>([
+  ["https://chatgpt.com/connector_platform_oauth_redirect", "ChatGPT"],
+  ["https://claude.ai/api/mcp/auth_callback", "Claude"],
+  ["https://claude.com/api/mcp/auth_callback", "Claude"],
+]);
+
+const GEMINI_REDIRECT_HOSTS = new Set([
+  "oauth-redirect.googleusercontent.com",
+  "oauth-redirect-sandbox.googleusercontent.com",
+  "oauth-redirect-test.googleusercontent.com",
+]);
+
+export function oauthClientForRedirect(redirect_uri: string): { name: string; host: string } | null {
+  let ru: URL;
+  try { ru = new URL(redirect_uri); } catch { return null; }
+  if (ru.protocol !== "https:" || ru.username || ru.password || ru.hash) return null;
+  const exact = EXACT_REDIRECT_CLIENTS.get(redirect_uri);
+  if (exact) return { name: exact, host: ru.hostname };
+  if (
+    ru.hostname === "chatgpt.com" && !ru.port && !ru.search &&
+    /^\/connector\/oauth\/[A-Za-z0-9_-]{8,128}$/.test(ru.pathname)
+  ) {
+    return { name: "ChatGPT", host: ru.hostname };
+  }
+  if (
+    GEMINI_REDIRECT_HOSTS.has(ru.hostname) && !ru.port && !ru.search &&
+    /^\/(?:r|a)\/[A-Za-z0-9_-]{8,256}$/.test(ru.pathname)
+  ) {
+    return { name: "Gemini", host: ru.hostname };
+  }
+  return null;
+}
+
+export function oauthScopeAllowed(scope: string): boolean {
+  const requested = scope.split(/\s+/).filter(Boolean);
+  return requested.every((s) => OAUTH_SCOPES_SUPPORTED.includes(s));
+}
+
 export async function accountFromOAuthToken(db: D1Database, token: string): Promise<Account | null> {
   if (!token) return null;
   const now = Math.floor(Date.now() / 1000);
@@ -54,7 +101,8 @@ export function oauthAuthorizationServerMetadata(origin: string) {
     token_endpoint: `${origin}/oauth/token`,
     userinfo_endpoint: `${origin}/oauth/userinfo`,
     registration_endpoint: `${origin}/oauth/register`,
-    scopes_supported: ["openid", "email", "profile", "blog:read", "blog:write"],
+    scopes_supported: [...OAUTH_SCOPES_SUPPORTED],
+    authorization_response_iss_parameter_supported: true,
     response_types_supported: ["code"],
     grant_types_supported: ["authorization_code", "refresh_token"],
     code_challenge_methods_supported: ["S256"],
@@ -121,7 +169,10 @@ export async function handleOAuthAuthorize(c: any): Promise<Response> {
   if (response_type !== "code") return c.text("unsupported_response_type: only code is supported", 400);
   if (!client_id) return c.text("invalid_request: client_id required", 400);
   if (!redirect_uri) return c.text("invalid_request: redirect_uri required", 400);
-  try { const ru = new URL(redirect_uri); if (ru.protocol !== "https:" && ru.hostname !== "localhost" && ru.hostname !== "127.0.0.1") return c.text("invalid_request: redirect_uri must be https", 400); } catch { return c.text("invalid_request: redirect_uri invalid", 400); }
+  // Never bounce (login, consent, or code) toward an unvalidated redirect.
+  const client = oauthClientForRedirect(redirect_uri);
+  if (!client) return c.text("invalid_request: redirect_uri not allowed", 400);
+  if (!oauthScopeAllowed(scope)) return c.text("invalid_request: scope not allowed", 400);
   if (!code_challenge) return c.text("invalid_request: code_challenge required (PKCE S256)", 400);
   if (code_challenge_method !== "S256") return c.text("invalid_request: only S256 is supported", 400);
   if (code_challenge.length < 43 || code_challenge.length > 128) return c.text("invalid_request: code_challenge invalid length", 400);
@@ -134,7 +185,7 @@ export async function handleOAuthAuthorize(c: any): Promise<Response> {
   }
 
   // Render consent page
-  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Authorize — Blognice</title><style>body{font-family:system-ui,sans-serif;max-width:560px;margin:3rem auto;padding:1.5rem} .card{border:1px solid #dfe4da;border-radius:12px;padding:1.5rem} .btn{padding:.6rem 1rem;border-radius:8px;border:1px solid #1a8917;background:#1a8917;color:#fff;cursor:pointer} .btn secondary{background:#fff;color:#1a8917} </style></head><body><div class="card"><h1>Connect to Blognice?</h1><p><strong>${esc(client_id)}</strong> wants to access your blogs.</p><p>Scope: ${esc(scope || "blog:read blog:write")}</p><p>Signed in as ${esc(account.email)}</p><form method="post" action="/oauth/authorize"><input type="hidden" name="response_type" value="code"><input type="hidden" name="client_id" value="${esc(client_id)}"><input type="hidden" name="redirect_uri" value="${esc(redirect_uri)}"><input type="hidden" name="scope" value="${esc(scope)}"><input type="hidden" name="state" value="${esc(state)}"><input type="hidden" name="code_challenge" value="${esc(code_challenge)}"><input type="hidden" name="code_challenge_method" value="S256"><button class="btn" name="decision" value="allow" type="submit">Allow</button> <button class="btn" name="decision" value="deny" type="submit" style="background:#fff;color:#1a8917">Deny</button></form></div></body></html>`;
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Authorize — Blognice</title><style>body{font-family:system-ui,sans-serif;max-width:560px;margin:3rem auto;padding:1.5rem} .card{border:1px solid #dfe4da;border-radius:12px;padding:1.5rem} .btn{padding:.6rem 1rem;border-radius:8px;border:1px solid #1a8917;background:#1a8917;color:#fff;cursor:pointer} .btn secondary{background:#fff;color:#1a8917} </style></head><body><div class="card"><h1>Connect to Blognice?</h1><p><strong>${esc(client.name)}</strong> wants to access your blogs.</p><p>Redirect: ${esc(client.host)}</p><p>Scope: ${esc(scope || "blog:read blog:write")}</p><p>Signed in as ${esc(account.email)}</p><form method="post" action="/oauth/authorize"><input type="hidden" name="response_type" value="code"><input type="hidden" name="client_id" value="${esc(client_id)}"><input type="hidden" name="redirect_uri" value="${esc(redirect_uri)}"><input type="hidden" name="scope" value="${esc(scope)}"><input type="hidden" name="state" value="${esc(state)}"><input type="hidden" name="code_challenge" value="${esc(code_challenge)}"><input type="hidden" name="code_challenge_method" value="S256"><button class="btn" name="decision" value="allow" type="submit">Allow</button> <button class="btn" name="decision" value="deny" type="submit" style="background:#fff;color:#1a8917">Deny</button></form></div></body></html>`;
   return c.html(html);
 }
 
@@ -148,17 +199,26 @@ export async function handleOAuthAuthorizePost(c: any): Promise<Response> {
   const code_challenge = String(form.code_challenge || "");
   const code_challenge_method = String(form.code_challenge_method || "S256");
 
+  // Session first, for both branches: the deny redirect must not be an
+  // unauthenticated open redirect, and form fields are revalidated below
+  // rather than trusted from the consent page.
+  const account = await currentAccount(c);
+  if (!account) return c.text("unauthorized", 401);
+  if (!oauthClientForRedirect(redirect_uri)) return c.text("invalid_request: redirect_uri not allowed", 400);
+  if (!oauthScopeAllowed(scope)) return c.text("invalid_request: scope not allowed", 400);
+
+  const origin = new URL(c.req.url).origin;
   if (decision === "deny") {
     const u = new URL(redirect_uri);
     u.searchParams.set("error", "access_denied");
+    u.searchParams.set("iss", origin);
     if (state) u.searchParams.set("state", state);
     return c.redirect(u.toString(), 302);
   }
   if (decision !== "allow") return c.text("invalid_request", 400);
+  if (!client_id) return c.text("invalid_request: client_id required", 400);
   if (code_challenge_method !== "S256") return c.text("PKCE S256 required", 400);
-
-  const account = await currentAccount(c);
-  if (!account) return c.text("unauthorized", 401);
+  if (code_challenge.length < 43 || code_challenge.length > 128) return c.text("invalid_request: code_challenge invalid", 400);
 
   const code = b64urlEncode(crypto.getRandomValues(new Uint8Array(32)));
   const now = Math.floor(Date.now() / 1000);
@@ -172,6 +232,7 @@ export async function handleOAuthAuthorizePost(c: any): Promise<Response> {
   }
   const u = new URL(redirect_uri);
   u.searchParams.set("code", code);
+  u.searchParams.set("iss", origin);
   if (state) u.searchParams.set("state", state);
   return c.redirect(u.toString(), 302);
 }
@@ -206,6 +267,8 @@ export async function handleOAuthToken(c: any): Promise<Response> {
     if (row.expires_at < now) return c.json({ error: "invalid_grant", error_description: "code expired" }, 400);
     if (row.redirect_uri !== redirect_uri) return c.json({ error: "invalid_grant", error_description: "redirect_uri mismatch" }, 400);
     if (row.client_id !== client_id) return c.json({ error: "invalid_grant", error_description: "client_id mismatch" }, 400);
+    // Codes minted before the redirect allowlist must not remain redeemable.
+    if (!oauthClientForRedirect(row.redirect_uri)) return c.json({ error: "invalid_grant", error_description: "redirect_uri not allowed" }, 400);
 
     // PKCE verification S256
     const expected = await pkceS256(code_verifier);

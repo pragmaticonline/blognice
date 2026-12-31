@@ -204,6 +204,255 @@ test("openai-apps-challenge serves the configured token, else 404", async () => 
   }
 });
 
+// --- report001: redirect_uri / client validation regression coverage ---
+
+const ALLOWED_CHATGPT_REDIRECT = "https://chatgpt.com/connector_platform_oauth_redirect";
+const ALLOWED_CLAUDE_REDIRECT = "https://claude.ai/api/mcp/auth_callback";
+const EVIL_REDIRECT = "https://attacker.example/cb";
+const REPORT_VERIFIER = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+
+async function reportChallenge() {
+  return Buffer.from(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(REPORT_VERIFIER))).toString("base64url");
+}
+
+async function seedSession(db, token) {
+  const now = Math.floor(Date.now() / 1000);
+  await db.prepare(
+    "INSERT INTO accounts (id, email, pw_hash, email_verified, email_verified_at, created_at) VALUES (21, 'oauth-victim@example.com', 'test', 1, ?, ?)",
+  ).bind(now, now).run();
+  await db.prepare(
+    "INSERT INTO sessions (token, account_id, created_at, expires_at) VALUES (?, 21, ?, ?)",
+  ).bind(token, now, now + 3600).run();
+  return { cookie: `bn_session=${token}` };
+}
+
+test("report001 #1: authorize rejects an unlisted redirect_uri before any login redirect", async () => {
+  const { mf, db } = await setupDb("oauth-report001-get-evil");
+  try {
+    const { blogniceApp } = await import("../src/index.ts");
+    const challenge = await reportChallenge();
+    const qs = new URLSearchParams({
+      response_type: "code", client_id: "ChatGPT-evil", redirect_uri: EVIL_REDIRECT,
+      scope: "blog:read blog:write", state: "st1",
+      code_challenge: challenge, code_challenge_method: "S256",
+    });
+    const res = await blogniceApp.request(
+      new Request(`https://www.blognice.test/oauth/authorize?${qs}`), undefined, baseEnv(db), ctx,
+    );
+    assert.equal(res.status, 400);
+    assert.match(await res.text(), /redirect_uri not allowed/);
+    assert.equal(res.headers.get("location"), null);
+  } finally { await mf.dispose(); }
+});
+
+test("report001 #2: authorize still checks PKCE shape once the redirect is allowed", async () => {
+  const { mf, db } = await setupDb("oauth-report001-pkce-shape");
+  try {
+    const { blogniceApp } = await import("../src/index.ts");
+    const noPkce = await blogniceApp.request(
+      new Request(`https://www.blognice.test/oauth/authorize?response_type=code&client_id=x&redirect_uri=${encodeURIComponent(ALLOWED_CLAUDE_REDIRECT)}&state=st1`),
+      undefined, baseEnv(db), ctx,
+    );
+    assert.equal(noPkce.status, 400);
+    assert.match(await noPkce.text(), /code_challenge required/);
+    const badScope = await blogniceApp.request(
+      new Request(`https://www.blognice.test/oauth/authorize?response_type=code&client_id=x&redirect_uri=${encodeURIComponent(ALLOWED_CLAUDE_REDIRECT)}&scope=admin&code_challenge=${await reportChallenge()}&code_challenge_method=S256`),
+      undefined, baseEnv(db), ctx,
+    );
+    assert.equal(badScope.status, 400);
+    assert.match(await badScope.text(), /scope not allowed/);
+  } finally { await mf.dispose(); }
+});
+
+test("report001 #3: deny requires a session and never redirects to an unlisted URI", async () => {
+  const { mf, db } = await setupDb("oauth-report001-deny");
+  try {
+    const { blogniceApp } = await import("../src/index.ts");
+    const post = (headers, body) => blogniceApp.request(
+      new Request("https://www.blognice.test/oauth/authorize", {
+        method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", ...headers }, body,
+      }), undefined, baseEnv(db), ctx,
+    );
+    // No session, attacker redirect: must not become an open redirect.
+    const anonEvil = await post({}, `decision=deny&redirect_uri=${EVIL_REDIRECT}&state=s`);
+    assert.equal(anonEvil.status, 401);
+    assert.equal(anonEvil.headers.get("location"), null);
+    // No session even with an allowed redirect: session check comes first.
+    const anonAllowed = await post({}, `decision=deny&redirect_uri=${encodeURIComponent(ALLOWED_CLAUDE_REDIRECT)}&state=s`);
+    assert.equal(anonAllowed.status, 401);
+    assert.equal(anonAllowed.headers.get("location"), null);
+    const auth = await seedSession(db, "report001-deny-session");
+    // Signed in but tampered/unlisted redirect: plain 400, no redirect.
+    const evilDeny = await post(auth, `decision=deny&redirect_uri=${EVIL_REDIRECT}&state=s`);
+    assert.equal(evilDeny.status, 400);
+    assert.equal(evilDeny.headers.get("location"), null);
+    // Signed in with an allowed redirect: deny redirects there with error + iss.
+    const okDeny = await post(auth, `decision=deny&redirect_uri=${encodeURIComponent(ALLOWED_CLAUDE_REDIRECT)}&state=s`);
+    assert.equal(okDeny.status, 302);
+    const loc = new URL(okDeny.headers.get("location"));
+    assert.equal(`${loc.origin}${loc.pathname}`, ALLOWED_CLAUDE_REDIRECT);
+    assert.equal(loc.searchParams.get("error"), "access_denied");
+    assert.equal(loc.searchParams.get("state"), "s");
+    assert.equal(loc.searchParams.get("iss"), "https://www.blognice.test");
+  } finally { await mf.dispose(); }
+});
+
+test("report001 #4: allow issues a code only to an allowlisted redirect, and it exchanges", async () => {
+  const { mf, db } = await setupDb("oauth-report001-allow");
+  try {
+    const { blogniceApp } = await import("../src/index.ts");
+    const env = baseEnv(db);
+    const auth = await seedSession(db, "report001-allow-session");
+    const challenge = await reportChallenge();
+    const post = (body) => blogniceApp.request(
+      new Request("https://www.blognice.test/oauth/authorize", {
+        method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", ...auth }, body,
+      }), undefined, env, ctx,
+    );
+    // Tampered form: unlisted redirect must not receive a code.
+    const evil = await post(new URLSearchParams({
+      decision: "allow", client_id: "ChatGPT-evil", redirect_uri: EVIL_REDIRECT,
+      scope: "blog:read blog:write", state: "st1",
+      code_challenge: challenge, code_challenge_method: "S256",
+    }).toString());
+    assert.equal(evil.status, 400);
+    assert.equal(evil.headers.get("location"), null);
+    const codeCount = await db.prepare("SELECT COUNT(*) AS n FROM oauth_authorization_codes").first();
+    assert.equal(Number(codeCount.n), 0);
+    // Consent page shows the verified client name for the redirect, not the raw client_id.
+    const consent = await blogniceApp.request(
+      new Request(`https://www.blognice.test/oauth/authorize?${new URLSearchParams({
+        response_type: "code", client_id: "attacker-chosen-id", redirect_uri: ALLOWED_CLAUDE_REDIRECT,
+        scope: "blog:read blog:write", state: "st1", code_challenge: challenge, code_challenge_method: "S256",
+      })}`, { headers: auth }), undefined, env, ctx,
+    );
+    assert.equal(consent.status, 200);
+    const consentHtml = await consent.text();
+    assert.match(consentHtml, /<strong>Claude<\/strong>/);
+    assert.match(consentHtml, /claude\.ai/);
+    assert.doesNotMatch(consentHtml, /<strong>attacker-chosen-id<\/strong>/);
+    // Legitimate allow: code is delivered only to the allowlisted redirect, with iss.
+    const allow = await post(new URLSearchParams({
+      decision: "allow", client_id: "chatgpt-dcr-client", redirect_uri: ALLOWED_CHATGPT_REDIRECT,
+      scope: "blog:read blog:write", state: "st1",
+      code_challenge: challenge, code_challenge_method: "S256",
+    }).toString());
+    assert.equal(allow.status, 302);
+    const loc = new URL(allow.headers.get("location"));
+    assert.equal(`${loc.origin}${loc.pathname}`, ALLOWED_CHATGPT_REDIRECT);
+    assert.equal(loc.searchParams.get("iss"), "https://www.blognice.test");
+    const code = loc.searchParams.get("code");
+    assert.ok(code);
+    // …and the code exchanges for tokens with the matching PKCE verifier.
+    const token = await blogniceApp.request(
+      new Request("https://www.blognice.test/oauth/token", {
+        method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code", code, redirect_uri: ALLOWED_CHATGPT_REDIRECT,
+          client_id: "chatgpt-dcr-client", code_verifier: REPORT_VERIFIER,
+        }).toString(),
+      }), undefined, env, ctx,
+    );
+    assert.equal(token.status, 200);
+    const granted = await token.json();
+    assert.ok(granted.access_token && granted.refresh_token);
+    assert.equal(granted.scope, "blog:read blog:write");
+  } finally { await mf.dispose(); }
+});
+
+test("report001: token endpoint refuses a stored code whose redirect is not allowlisted", async () => {
+  const { mf, db } = await setupDb("oauth-report001-legacy-code");
+  try {
+    const { blogniceApp } = await import("../src/index.ts");
+    const now = Math.floor(Date.now() / 1000);
+    await db.prepare(
+      "INSERT INTO accounts (id, email, pw_hash, email_verified, email_verified_at, created_at) VALUES (21, 'oauth-victim@example.com', 'test', 1, ?, ?)",
+    ).bind(now, now).run();
+    await db.prepare(
+      `INSERT INTO oauth_authorization_codes (code, client_id, redirect_uri, account_id, scope, code_challenge, code_challenge_method, created_at, expires_at, used)
+       VALUES ('legacy-evil-code', 'ChatGPT-evil', ?, 21, 'blog:read blog:write', ?, 'S256', ?, ?, 0)`,
+    ).bind(EVIL_REDIRECT, await reportChallenge(), now, now + 600).run();
+    const res = await blogniceApp.request(
+      new Request("https://www.blognice.test/oauth/token", {
+        method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code", code: "legacy-evil-code", redirect_uri: EVIL_REDIRECT,
+          client_id: "ChatGPT-evil", code_verifier: REPORT_VERIFIER,
+        }).toString(),
+      }), undefined, baseEnv(db), ctx,
+    );
+    assert.equal(res.status, 400);
+    assert.equal((await res.json()).error, "invalid_grant");
+  } finally { await mf.dispose(); }
+});
+
+test("report001: Gemini (Google Connected Apps) redirect patterns are allowlisted, lookalikes are not", async () => {
+  const { mf, db } = await setupDb("oauth-report001-gemini");
+  try {
+    const { blogniceApp } = await import("../src/index.ts");
+    const challenge = await reportChallenge();
+    const get = (redirect_uri, headers) => blogniceApp.request(
+      new Request(`https://www.blognice.test/oauth/authorize?${new URLSearchParams({
+        response_type: "code", client_id: "gemini-dcr-client", redirect_uri,
+        scope: "blog:read blog:write", state: "st1", code_challenge: challenge, code_challenge_method: "S256",
+      })}`, headers ? { headers } : undefined), undefined, baseEnv(db), ctx,
+    );
+    // Documented Google patterns pass validation (anonymous users reach login).
+    for (const uri of [
+      "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-1234567890-www_blognice_com",
+      "https://oauth-redirect-sandbox.googleusercontent.com/a/user_bound_custom-mcp-1234567890-www_blognice_com",
+      "https://oauth-redirect-test.googleusercontent.com/r/user_bound_custom-mcp-1234567890-www_blognice_com",
+    ]) {
+      const res = await get(uri);
+      assert.equal(res.status, 302, uri);
+      assert.match(res.headers.get("location"), /\/login\?return=/);
+    }
+    // Lookalikes and smuggled shapes stay rejected.
+    for (const uri of [
+      "https://oauth-redirect.googleusercontent.com.evil.example/r/user_bound_custom-mcp-1234567890-x",
+      "https://oauth-redirect.googleusercontent.com/r/user_bound/extra-segment",
+      "https://oauth-redirect.googleusercontent.com/x/user_bound_custom-mcp-1234567890-x",
+      "https://oauth-redirect.googleusercontent.com/r/",
+    ]) {
+      const res = await get(uri);
+      assert.equal(res.status, 400, uri);
+      assert.equal(res.headers.get("location"), null);
+    }
+    // Consent shows the verified name, and a code is only delivered to Google's host.
+    const auth = await seedSession(db, "report001-gemini-session");
+    const geminiUri = "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-1234567890-www_blognice_com";
+    const consent = await get(geminiUri, auth);
+    assert.equal(consent.status, 200);
+    assert.match(await consent.text(), /<strong>Gemini<\/strong>/);
+    const allow = await blogniceApp.request(
+      new Request("https://www.blognice.test/oauth/authorize", {
+        method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", ...auth },
+        body: new URLSearchParams({
+          decision: "allow", client_id: "gemini-dcr-client", redirect_uri: geminiUri,
+          scope: "blog:read blog:write", state: "st1", code_challenge: challenge, code_challenge_method: "S256",
+        }).toString(),
+      }), undefined, baseEnv(db), ctx,
+    );
+    assert.equal(allow.status, 302);
+    const loc = new URL(allow.headers.get("location"));
+    assert.equal(loc.hostname, "oauth-redirect.googleusercontent.com");
+    assert.ok(loc.searchParams.get("code"));
+  } finally { await mf.dispose(); }
+});
+
+test("OAuth metadata advertises RFC 9207 issuer identification for the stable ChatGPT callback", async () => {
+  const { mf, db } = await setupDb("oauth-iss-meta");
+  try {
+    const { blogniceApp } = await import("../src/index.ts");
+    const res = await blogniceApp.request(
+      new Request("https://www.blognice.test/.well-known/oauth-authorization-server"),
+      undefined, baseEnv(db), ctx,
+    );
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).authorization_response_iss_parameter_supported, true);
+  } finally { await mf.dispose(); }
+});
+
 test("OAuth PKCE helpers produce S256 and tokens (unit)", async () => {
   const { pkceS256, generateOAuthToken } = await import("../src/oauth.ts");
   const verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
