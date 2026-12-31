@@ -27,7 +27,7 @@
   },
   "dependencies": {
     "fflate": "^0.8.4",
-    "hono": "^4.13.28",
+    "hono": "^5.0.6",
     "rehype-sanitize": "^6.0.0",
     "rehype-stringify": "^10.0.1",
     "remark-gfm": "^4.0.1",
